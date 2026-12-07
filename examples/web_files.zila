@@ -1,0 +1,45 @@
+// Sending files on `use web`: `web.send_file` streams a file with `Content-Length`, a type from
+// its extension and support for `Range` requests (resumable downloads, media players).
+//
+//   zila examples/web_files.zila -o web_files.exe
+//
+// The file is read in 64 KiB pieces, never whole. `web.safe_join(root, path)` joins a path from a
+// request to a directory and refuses what would leave it (`..`, absolute paths, drive letters).
+// This program writes a small file next to itself, serves it and asks for all of it, for a range
+// and for a path that tries to climb out of the directory.
+
+package main
+
+use web
+use fs
+
+func main() -> error
+    try await fs.write("web_files_demo.txt", "0123456789abcdefghij")
+    var app = web.server(port: 0)
+    app.get("/files/*path", func(req)
+        let path = try web.safe_join(".", req.param("path") ?? "")
+        return try web.send_file(req, path)
+    end)
+    let running = try app.start()
+    let base = "http://127.0.0.1:{running.port}/files/"
+
+    let whole = try web.get(base + "web_files_demo.txt")
+    print("whole: {whole.status} {whole.header("Content-Type") ?? "-"} {whole.header("Content-Length") ?? "-"} {whole.body}")
+
+    var range: Map<text, text> = {}
+    range["Range"] = "bytes=10-14"
+    let part = try web.request(web.Get, base + "web_files_demo.txt", range, "")
+    print("range: {part.status} {part.header("Content-Range") ?? "-"} {part.body}")
+
+    range["Range"] = "bytes=100-"
+    let past = try web.request(web.Get, base + "web_files_demo.txt", range, "")
+    print("past the end: {past.status} {past.header("Content-Range") ?? "-"}")
+
+    let missing = try web.get(base + "nothing.txt")
+    print("missing: {missing.status}")
+    let climb = try web.get(base + "..%2Fsecret.txt")
+    print("climbing out: {climb.status}")
+    running.stop()
+    try await fs.remove("web_files_demo.txt")
+    return
+end

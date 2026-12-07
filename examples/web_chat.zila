@@ -1,0 +1,108 @@
+// A chat room on `use web`: WebSocket connections that broadcast to each other through channels.
+//
+//   zila examples/web_chat.zila -o web_chat.exe
+//
+// `app.websocket(pattern, handler)` upgrades a GET: the handler receives the handshake request and
+// a `Socket` and owns the connection until it returns. It checks the `Origin` header for you (only
+// pages served from the same host may connect; `websocket_with` takes a list of other origins).
+// Each connection has an inbox, a channel; one task sends what arrives in it with `send_text`
+// while the handler waits in `recv`, which is safe because sends from several tasks never
+// interleave. This program also opens two clients with `web.connect_ws` to show a conversation;
+// to chat from a browser, serve forever (`app.run()`) and open the page at `/`.
+
+package main
+
+use web
+use task
+use text
+
+type Peer = record
+    id: int
+    inbox: Channel<text>
+end
+
+var peers: []Peer = []
+var next_id = 1
+
+func broadcast(line: text)
+    for p in peers
+        p.inbox.send(line)
+    end
+end
+
+func leave(id: int)
+    var rest: []Peer = []
+    for p in peers
+        if p.id == id
+            p.inbox.close()
+        else
+            rest.add(p)
+        end
+    end
+    peers = rest
+end
+
+// Sends what arrives in the inbox until it is closed (an empty line never travels).
+func pump(s: web.Socket, inbox: Channel<text>)
+    while true
+        let line = inbox.receive()
+        if line.len == 0
+            return
+        end
+        match s.send_text(line)
+            ok -> task.yield()
+            err(e) -> return
+        end
+    end
+end
+
+// Prints the next message a client receives.
+func say(who: text, s: web.Socket) -> error
+    let m = try s.recv()
+    print("{who} sees: {m.data}")
+    return
+end
+
+let PAGE = "<!doctype html><title>zila chat</title><ul id=log></ul><form id=f><input id=m autofocus> <button>send</button></form><script>var who = prompt('name?') || 'guest'; var ws = new WebSocket((location.protocol == 'https:' ? 'wss://' : 'ws://') + location.host + '/chat?name=' + encodeURIComponent(who)); ws.onmessage = function(e) \{ var li = document.createElement('li'); li.textContent = e.data; log.appendChild(li); \}; f.onsubmit = function(ev) \{ ev.preventDefault(); ws.send(m.value); m.value = ''; \};</script>"
+
+func main() -> error
+    var app = web.server(port: 0)
+    app.get("/", func(req)
+        return web.html_page(200, web.raw(PAGE))
+    end)
+    app.websocket("/chat", func(req, s)
+        let name = req.query_param("name") ?? "guest"
+        let me = Peer { id: next_id, inbox: channel(text) }
+        next_id += 1
+        peers.add(me)
+        spawn pump(s, me.inbox)
+        broadcast("{name} joined")
+        while true
+            match s.recv()
+                ok(m) -> broadcast("{name}: {m.data}")
+                err(e) -> break
+            end
+        end
+        leave(me.id)
+        broadcast("{name} left")
+        return
+    end)
+    let running = try app.start()
+    let url = "ws://127.0.0.1:{running.port}/chat"
+
+    let alice = try web.connect_ws(url + "?name=alice", web.socket_options())
+    try say("alice", alice)
+    let bob = try web.connect_ws(url + "?name=bob", web.socket_options())
+    try say("alice", alice)
+    try say("bob", bob)
+
+    try alice.send_text("hello")
+    try say("alice", alice)
+    try say("bob", bob)
+
+    try bob.close(1000, "bye")
+    try say("alice", alice)
+    try alice.close(1000, "bye")
+    running.stop()
+    return
+end

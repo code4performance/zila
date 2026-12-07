@@ -28,6 +28,7 @@ extern "system" func CreateFileW(name: *u8, access: u32, share: u32, security: u
 extern "system" func ReadFile(handle: usize, buffer: *u8, count: u32, done: usize, overlapped: *task.Op) -> i32
 extern "system" func WriteFile(handle: usize, buffer: *u8, count: u32, done: usize, overlapped: *task.Op) -> i32
 extern "system" func CloseHandle(handle: usize) -> i32
+extern "system" func DeleteFileW(name: *u8) -> i32
 extern "system" func GetStdHandle(n: i32) -> usize
 extern "system" func SetConsoleCP(code_page: u32) -> i32
 extern "system" func GetFileSizeEx(handle: usize, size: *long) -> i32
@@ -177,6 +178,28 @@ pub async func write(path: text, data: text) -> error
         end
         let put = try transfer(f, c.cstr(data) + done, count, done, true, path)
         done += put
+    end
+    return
+end
+
+// The size of a file in bytes.
+pub async func size(path: text) -> long or error
+    task.io_init()
+    let f = try open_file_mode(path, 0)
+    let n = try file_size(f, path)
+    f.close()
+    return n
+end
+
+// Deletes a file. A file that is not there is a `NotFound` error.
+pub async func remove(path: text) -> error
+    let w = wide(path)
+    var ok: i32 = 0
+    unsafe
+        ok = DeleteFileW(w.ptr)
+    end
+    if ok == 0
+        return sys.error_for(task.last_error(), path)
     end
     return
 end

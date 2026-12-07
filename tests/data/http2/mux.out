@@ -1,0 +1,16 @@
+first 100 ms: HEADERS 3 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+first 100 ms: DATA 3 3 '7 -' end
+later: HEADERS 1 :status=200 content-type=text/plain; charset=utf-8 content-length=8
+later: DATA 1 8 'slow 300' end
+answered 100 of 100, in time: true
+over the limit: RST 7 REFUSED_STREAM
+completed 3
+after the slots came back: HEADERS 9 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+after the slots came back: DATA 9 3 '1 -' end
+reset and reopen: RST 5 REFUSED_STREAM
+handlers ended: HEADERS 3 :status=200 content-type=text/plain; charset=utf-8 content-length=8
+handlers ended: DATA 3 8 'slow 200' end
+handlers ended: HEADERS 7 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+handlers ended: DATA 7 3 '1 -' end
+advertised: SETTINGS 3=3 4=1048576 6=16384
+advertised: WINDOW_UPDATE 0 16711681

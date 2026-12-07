@@ -501,7 +501,7 @@ func backoff(retry_after: text, attempt: int) -> long
 end
 
 func client_options(c: Client) -> web.ClientOptions
-    return web.ClientOptions { max_response: 33554432, timeout: c.timeout, max_redirects: 0 }
+    return web.ClientOptions { max_response: 33554432, timeout: c.timeout, max_redirects: 0, jar: nil, ca_file: "", http2: false }
 end
 
 // POSTs `body`, retrying what is worth retrying, and returns a successful response.
@@ -750,7 +750,7 @@ func stream_with(c: Client, req: Request, tools: []Tool, on_text: func(text) -> 
         var status = 0
         var retry_after = ""
         var err_body = ""
-        match web.stream(client_options(c), web.Post, url, headers(c), body, func(p) return feed(a, p) end)
+        match web.stream_pieces(client_options(c), web.Post, url, headers(c), body, func(p) return feed(a, p) end)
             ok(res) ->
                 status = res.status
                 retry_after = res.header("retry-after") ?? ""

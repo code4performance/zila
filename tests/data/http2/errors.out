@@ -1,0 +1,61 @@
+bad preface: SETTINGS 3=100 4=1048576 6=16384
+bad preface: WINDOW_UPDATE 0 16711681
+bad preface: GOAWAY PROTOCOL_ERROR last=0
+short bad preface: SETTINGS 3=100 4=1048576 6=16384
+short bad preface: WINDOW_UPDATE 0 16711681
+short bad preface: GOAWAY PROTOCOL_ERROR last=0
+upper-case name: RST 1 PROTOCOL_ERROR
+upper-case name then: HEADERS 3 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+upper-case name then: DATA 3 3 '1 -' end
+te gzip: RST 5 PROTOCOL_ERROR
+te trailers: HEADERS 7 :status=200 content-type=text/plain; charset=utf-8 content-length=21
+te trailers: DATA 7 21 'HTTP/2 true localhost' end
+connection header: RST 9 PROTOCOL_ERROR
+upgrade header: RST 11 PROTOCOL_ERROR
+missing :path: RST 13 PROTOCOL_ERROR
+repeated :method: RST 15 PROTOCOL_ERROR
+pseudo after regular: RST 17 PROTOCOL_ERROR
+empty :path: RST 19 PROTOCOL_ERROR
+response pseudo: RST 21 PROTOCOL_ERROR
+unknown method: HEADERS 23 :status=501 content-type=text/plain; charset=utf-8 content-length=22
+unknown method: DATA 23 22 'method not implemented' end
+path without slash: HEADERS 25 :status=400 content-type=text/plain; charset=utf-8 content-length=42
+path without slash: DATA 25 42 end
+content-length 10, 5 bytes: RST 27 PROTOCOL_ERROR
+content-length 3, 5 bytes: RST 29 PROTOCOL_ERROR
+content-length 5, 5 bytes: HEADERS 31 :status=200 content-type=text/plain; charset=utf-8 content-length=5
+content-length 5, 5 bytes: DATA 31 5 'got 5' end
+content-length 5, no body: RST 33 PROTOCOL_ERROR
+handler ran 1 times
+DATA after END_STREAM: RST 35 STREAM_CLOSED
+WINDOW_UPDATE 0 on a stream: RST 3 PROTOCOL_ERROR
+unknown frame: PING-ACK
+priority: PING-ACK
+huge headers: HEADERS 1 :status=431 content-type=text/plain; charset=utf-8 content-length=25
+huge headers: DATA 1 25 'request headers too large' end
+huge headers then: HEADERS 3 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+huge headers then: DATA 3 3 '1 -' end
+huge headers with body: HEADERS 5 :status=431 content-type=text/plain; charset=utf-8 content-length=25
+huge headers with body: DATA 5 25 'request headers too large' end
+huge headers with body then: HEADERS 7 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+huge headers with body then: DATA 7 3 '1 -' end
+oversized frame: GOAWAY FRAME_SIZE_ERROR last=0
+decreasing stream id: GOAWAY PROTOCOL_ERROR last=5
+HEADERS on a closed stream: HEADERS 5 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+HEADERS on a closed stream: DATA 5 3 '1 -' end
+HEADERS on a closed stream: GOAWAY STREAM_CLOSED last=5
+even stream id: GOAWAY PROTOCOL_ERROR last=0
+DATA on stream 0: GOAWAY PROTOCOL_ERROR last=0
+DATA on an idle stream: GOAWAY PROTOCOL_ERROR last=0
+PUSH_PROMISE: GOAWAY PROTOCOL_ERROR last=0
+HEADERS without END_HEADERS then DATA: GOAWAY PROTOCOL_ERROR last=1
+CONTINUATION on another stream: GOAWAY PROTOCOL_ERROR last=1
+CONTINUATION alone: GOAWAY PROTOCOL_ERROR last=0
+connection window overflow: GOAWAY FLOW_CONTROL_ERROR last=0
+stream window overflow: RST 1 FLOW_CONTROL_ERROR
+SETTINGS enable_push 2: GOAWAY PROTOCOL_ERROR last=0
+SETTINGS on a stream: GOAWAY PROTOCOL_ERROR last=0
+HPACK integer with 20 continuation bytes: GOAWAY COMPRESSION_ERROR last=1
+HPACK index 0: GOAWAY COMPRESSION_ERROR last=1
+PING of 5 bytes: GOAWAY FRAME_SIZE_ERROR last=0
+RST_STREAM on an idle stream: GOAWAY PROTOCOL_ERROR last=0

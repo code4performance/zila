@@ -1,0 +1,403 @@
+package main
+
+use web
+use crypto
+use fs
+use sys
+use text
+
+var fails = 0
+var checks = 0
+
+func check(name: text, ok: bool)
+    checks += 1
+    if not ok
+        fails += 1
+        print("FAIL {name}")
+    end
+end
+
+func list_text(items: []web.HpackField) -> text
+    var out = ""
+    for f in items
+        out = out + "{f.name}=>{f.value}\n"
+    end
+    return out
+end
+
+func unhex(h: text) -> text
+    match crypto.unhex(h)
+        ok(b) -> return b
+        err(e) -> abort("bad hex {h}")
+    end
+end
+
+func fields_equal(a: []web.HpackField, b: []web.HpackField) -> bool
+    if a.len != b.len
+        return false
+    end
+    for i in 0..a.len
+        if a[i].name != b[i].name or a[i].value != b[i].value
+            return false
+        end
+    end
+    return true
+end
+
+func split_pair(s: text) -> web.HpackField
+    let at = text.index_of(s, "=>")
+    return web.hpack_field(s.slice(0, at), s.slice(at + 2, s.len))
+end
+
+// error message of a failed decode, or "" when it succeeded
+func decode_error(ref d: web.HpackDecoder, block: text) -> text
+    match web.hpack_decode(ref d, block)
+        ok(b) -> return ""
+        err(e) -> return e.message
+    end
+end
+
+func test_vectors(path: text)
+    let raw = await fs.read(path)
+    var data = ""
+    match raw
+        ok(t) -> data = t
+        err(e) -> abort("cannot read {path}: {e.message}")
+    end
+    var dec = web.hpack_decoder(4096, 1000000, 1000000)
+    var enc = web.hpack_encoder(4096, false)
+    var name = ""
+    var blocks = 0
+    var want_fields: []web.HpackField = []
+    var want_table: []web.HpackField = []
+    var want_size: long = 0
+    var hex = ""
+    var huff = false
+    var table_limit: long = 4096
+    for line in text.lines(data)
+        if line.len == 0 or text.starts_with(line, "#")
+            continue
+        end
+        let parts = text.split(line, " ")
+        if parts[0] == "int"
+            let prefix = int(parse(parts[1]))
+            let value = parse(parts[2])
+            var out: []long = []
+            web.hpack_int_encode(ref out, prefix, 0, value)
+            check("int encode {parts[1]} {parts[2]}", crypto.hex(crypto.from_bytes(out)) == parts[3])
+            match web.hpack_int_decode(unhex(parts[3]), 0, prefix)
+                ok(r) -> check("int decode {parts[1]} {parts[2]}", r.value == value and r.pos == parts[3].len / 2)
+                err(e) -> check("int decode {parts[1]} {parts[2]}", false)
+            end
+        else if parts[0] == "seq"
+            name = parts[1]
+            table_limit = parse(parts[2])
+            dec = web.hpack_decoder(table_limit, 1000000, 1000000)
+            enc = web.hpack_encoder(table_limit, name == "C.4")
+            blocks = 0
+        else if parts[0] == "block"
+            hex = parts[1]
+            huff = parts[2] == "huffman"
+            want_fields = []
+            want_table = []
+            want_size = 0
+        else if parts[0] == "field"
+            want_fields.add(split_pair(line.slice(6, line.len)))
+        else if parts[0] == "table"
+            want_table.add(split_pair(line.slice(6, line.len)))
+        else if parts[0] == "size"
+            want_size = parse(parts[1])
+        else if parts[0] == "end"
+            blocks += 1
+            let label = "{name} block {blocks}"
+            match web.hpack_decode(ref dec, unhex(hex))
+                ok(b) ->
+                    check("{label} fields", fields_equal(b.fields, want_fields))
+                    check("{label} not too large", not b.too_large)
+                    check("{label} table length", dec.table_len() == want_table.len)
+                    check("{label} table size", dec.table_size() == want_size)
+                    var same = dec.table_len() == want_table.len
+                    if same
+                        for j in 0..want_table.len
+                            let en = dec.table_entry(j)
+                            if en.name != want_table[j].name or en.value != want_table[j].value
+                                same = false
+                            end
+                        end
+                    end
+                    check("{label} table entries", same)
+                err(e) -> check("{label} decode: {e.message}", false)
+            end
+            // C.3 and C.4 are reproduced exactly by an encoder without or with Huffman
+            if name == "C.3" or name == "C.4"
+                let got = crypto.hex(web.hpack_encode(ref enc, want_fields))
+                check("{label} encoder", got == hex)
+            end
+        end
+    end
+    check("vectors seen", blocks > 0)
+end
+
+func parse(s: text) -> long
+    match text.parse_long(s)
+        ok(v) -> return v
+        err(e) -> abort("bad number {s}")
+    end
+end
+
+func test_ints()
+    let values: []long = [0, 1, 2, 30, 31, 32, 126, 127, 128, 129, 254, 255, 256, 1337, 16383, 16384, 65535, 1000000, 2147483646, 2147483647]
+    for prefix in 1..9
+        for v in values
+            var out: []long = []
+            web.hpack_int_encode(ref out, prefix, 0, v)
+            let bs = crypto.from_bytes(out)
+            match web.hpack_int_decode(bs, 0, prefix)
+                ok(r) -> check("int roundtrip {prefix} {v}", r.value == v and r.pos == bs.len)
+                err(e) -> check("int roundtrip {prefix} {v}: {e.message}", false)
+            end
+        end
+    end
+    // the high bits of the first byte are not part of the integer
+    match web.hpack_int_decode(unhex("ff9a0a"), 0, 5)
+        ok(r) -> check("int ignores flag bits", r.value == 1337)
+        err(e) -> check("int ignores flag bits", false)
+    end
+end
+
+func test_huffman()
+    var all: []long = []
+    for b in 0..256
+        all.add(long(b))
+        let one = crypto.from_bytes([long(b)])
+        let enc = web.hpack_huffman_encode(one)
+        check("huffman length {b}", enc.len == web.hpack_huffman_len(one))
+        match web.hpack_huffman_decode(enc, 100)
+            ok(t) -> check("huffman round trip byte {b}", crypto.hex(t) == crypto.hex(one))
+            err(e) -> check("huffman round trip byte {b}: {e.message}", false)
+        end
+    end
+    var rev: []long = []
+    for b in 0..256
+        rev.add(long(255 - b))
+    end
+    for s in [crypto.from_bytes(all), crypto.from_bytes(rev), "", "www.example.com", "no-cache", "custom-key", "Mon, 21 Oct 2013 20:13:21 GMT"]
+        match web.hpack_huffman_decode(web.hpack_huffman_encode(s), 100000)
+            ok(t) -> check("huffman round trip string", crypto.hex(t) == crypto.hex(s))
+            err(e) -> check("huffman round trip string: {e.message}", false)
+        end
+    end
+    check("huffman www.example.com", crypto.hex(web.hpack_huffman_encode("www.example.com")) == "f1e3c2e5f23a6ba0ab90f4ff")
+    check("huffman no-cache", crypto.hex(web.hpack_huffman_encode("no-cache")) == "a8eb10649cbf")
+    // the decoder stops at the length limit
+    match web.hpack_huffman_decode(web.hpack_huffman_encode("abcdefgh"), 4)
+        ok(t) -> check("huffman limit", false)
+        err(e) -> check("huffman limit", text.starts_with(e.message, "COMPRESSION_ERROR"))
+    end
+end
+
+func expect_error(name: text, hexblock: text)
+    var d = web.hpack_decoder(4096, 100000, 1000)
+    let msg = decode_error(ref d, unhex(hexblock))
+    check("error case {name}", text.starts_with(msg, "COMPRESSION_ERROR"))
+    if not text.starts_with(msg, "COMPRESSION_ERROR")
+        print("   got [{msg}]")
+    end
+end
+
+func test_errors()
+    expect_error("index 0", "80")
+    expect_error("index beyond the tables", "be")
+    expect_error("index beyond the tables (large)", "ff8001")
+    expect_error("literal name index beyond", "7f4a0161")
+    var long_int = "ff"
+    for i in 0..20
+        long_int = long_int + "80"
+    end
+    expect_error("integer with 20 continuation bytes", long_int + "00")
+    expect_error("integer overflow", "ffffffffff7f")
+    expect_error("integer 2^31", "ff81808080" + "08")
+    expect_error("cut integer", "ff")
+    expect_error("cut integer 2", "ff80")
+    expect_error("literal name with long int", "4" + "f" + "ffffffffff0f")
+    // table size update above the advertised size: 4097 with a 5-bit prefix
+    var up: []long = []
+    web.hpack_int_encode(ref up, 5, 32, 4097)
+    expect_error("table size above the advertised one", crypto.hex(crypto.from_bytes(up)))
+    expect_error("table size update after a field", "8220")
+    expect_error("truncated string", "400a6375")
+    expect_error("string longer than the limit", "4001610" + "0" + "00")
+    expect_error("string longer than the limit (1001)", crypto.hex(crypto.from_bytes([64, 1, 97, 127, 234, 7])) + "00")
+    expect_error("missing value", "4001" + "61")
+    expect_error("huffman padding of 8 bits", "4001618" + "1ff")
+    expect_error("huffman padding not ones", "40016181" + "00")
+    // 'a' is 00011 (5 bits); padding must be 111
+    expect_error("huffman bad padding bits", "400161" + "81" + "18")
+    // EOS = 30 ones, in 4 bytes
+    expect_error("huffman EOS", "40016184ffffffff")
+    expect_error("empty name literal is cut", "4000")
+    // valid blocks that look odd are accepted
+    var d = web.hpack_decoder(4096, 100000, 1000)
+    check("padding 'a' ok", decode_error(ref d, unhex("400161" + "81" + "1f")) == "")
+    check("empty block ok", decode_error(ref d, "") == "")
+    check("size update to 0 ok", decode_error(ref d, unhex("20")) == "")
+    check("size update to limit ok", decode_error(ref d, unhex("3fe11f")) == "")
+    check("two size updates ok", decode_error(ref d, unhex("2020" + "82")) == "")
+end
+
+func test_list_size()
+    // "a: b" counts 1 + 1 + 32 = 34
+    var d = web.hpack_decoder(4096, 68, 1000)
+    let two = unhex("400161" + "0162" + "be")
+    match web.hpack_decode(ref d, two)
+        ok(b) ->
+            check("size exactly at the limit", not b.too_large and b.fields.len == 2 and b.list_size == 68)
+        err(e) -> check("size at limit: {e.message}", false)
+    end
+    var d2 = web.hpack_decoder(4096, 67, 1000)
+    match web.hpack_decode(ref d2, two)
+        ok(b) -> check("size one over the limit", b.too_large and b.fields.len == 0 and b.list_size == 68)
+        err(e) -> check("size over: {e.message}", false)
+    end
+    // the over-size block still fed the table, so the next block can use the new entry
+    check("table consistent after too large", d2.table_len() == 1 and d2.table_entry(0).name == "a")
+    match web.hpack_decode(ref d2, unhex("be"))
+        ok(b) -> check("later block fine", not b.too_large and b.fields.len == 1 and b.fields[0].value == "b")
+        err(e) -> check("later block: {e.message}", false)
+    end
+    // a huge literal (100 chars) in a block over max_list is consumed and indexed or dropped like any other
+    var d3 = web.hpack_decoder(4096, 100, 1000)
+    var out: []long = [64, 1, 120, 100]
+    for i in 0..100
+        out.add(65)
+    end
+    out.add(130)
+    match web.hpack_decode(ref d3, crypto.from_bytes(out))
+        ok(b) -> check("big literal flagged", b.too_large and b.fields.len == 0 and b.list_size == 175)
+        err(e) -> check("big literal: {e.message}", false)
+    end
+    check("big literal indexed", d3.table_len() == 1 and d3.table_size() == 133)
+    // a table entry bigger than the table empties it
+    var d4 = web.hpack_decoder(100, 100000, 1000)
+    check("fill", decode_error(ref d4, unhex("400161" + "0162")) == "")
+    check("one entry", d4.table_len() == 1 and d4.table_size() == 34)
+    var out2: []long = [64, 1, 120, 100]
+    for i in 0..100
+        out2.add(65)
+    end
+    check("too big entry empties the table", decode_error(ref d4, crypto.from_bytes(out2)) == "")
+    check("table empty", d4.table_len() == 0 and d4.table_size() == 0)
+    // a size update to 0 evicts everything
+    check("shrink", decode_error(ref d, unhex("400161" + "0162")) == "")
+    check("shrink to 0", decode_error(ref d, unhex("20")) == "")
+    check("table emptied", d.table_len() == 0)
+end
+
+func test_never_indexed()
+    var d = web.hpack_decoder(4096, 100000, 1000)
+    match web.hpack_decode(ref d, unhex("100870617373776f726406736563726574"))
+        ok(b) -> check("never indexed flag", b.fields.len == 1 and b.fields[0].sensitive and d.table_len() == 0)
+        err(e) -> check("never indexed", false)
+    end
+    // the encoder never indexes cookie, set-cookie and authorization
+    var enc = web.hpack_encoder(4096, true)
+    let blk = web.hpack_encode(ref enc, [web.hpack_field("cookie", "a=b"), web.hpack_field("set-cookie", "x=y"), web.hpack_field("authorization", "Bearer t"), web.hpack_field("x-a", "1")])
+    check("encoder table has only x-a", enc.table_len() == 1)
+    var d2 = web.hpack_decoder(4096, 100000, 1000)
+    match web.hpack_decode(ref d2, blk)
+        ok(b) ->
+            check("sensitive round trip", b.fields.len == 4 and b.fields[0].sensitive and b.fields[1].sensitive and b.fields[2].sensitive and not b.fields[3].sensitive)
+            check("sensitive values", b.fields[0].value == "a=b" and b.fields[2].value == "Bearer t")
+        err(e) -> check("sensitive: {e.message}", false)
+    end
+    check("decoder table has only x-a", d2.table_len() == 1)
+    // an explicit sensitive field
+    var enc2 = web.hpack_encoder(4096, false)
+    let f = web.HpackField { name: "x-secret", value: "v", sensitive: true }
+    let blk2 = web.hpack_encode(ref enc2, [f, f])
+    check("sensitive never added", enc2.table_len() == 0)
+    var d3 = web.hpack_decoder(4096, 100000, 1000)
+    match web.hpack_decode(ref d3, blk2)
+        ok(b) -> check("explicit sensitive", b.fields.len == 2 and b.fields[1].sensitive)
+        err(e) -> check("explicit sensitive", false)
+    end
+end
+
+var seed: long = 12345
+
+func rnd(n: long) -> long
+    seed = (seed * 1103515245 + 12345) bitand 2147483647
+    return (seed >> 8) % n
+end
+
+func rnd_text(n: long) -> text
+    var out: []long = []
+    let len = rnd(n)
+    for i in 0..len
+        out.add(32 + rnd(95))
+    end
+    return crypto.from_bytes(out)
+end
+
+func test_roundtrip()
+    let names = ["accept", "user-agent", ":path", "x-request-id", "cookie", "set-cookie", "content-type", "x-custom", "cache-control", "etag", ":status", "authorization", "date"]
+    var enc = web.hpack_encoder(4096, true)
+    var dec = web.hpack_decoder(4096, 1000000, 1000000)
+    var bad = 0
+    var tables_equal = 0
+    for round in 0..1000
+        var fs: []web.HpackField = []
+        let n = 1 + rnd(8)
+        for i in 0..n
+            var name = names[int(rnd(names.len))]
+            if rnd(5) == 0
+                name = "x-" + text.lower(text.replace(text.trim(rnd_text(10)), " ", "-"))
+                if name == "x-"
+                    name = "x-a"
+                end
+            end
+            var value = rnd_text(40)
+            if rnd(3) == 0
+                value = "stable-{rnd(4)}"
+            end
+            fs.add(web.hpack_field(name, value))
+        end
+        if round == 400
+            web.hpack_encoder_resize(ref enc, 256)
+        end
+        if round == 600
+            web.hpack_encoder_resize(ref enc, 0)
+            web.hpack_encoder_resize(ref enc, 2000)
+        end
+        let blk = web.hpack_encode(ref enc, fs)
+        match web.hpack_decode(ref dec, blk)
+            ok(b) ->
+                if not fields_equal(b.fields, fs) or b.too_large
+                    bad += 1
+                end
+            err(e) ->
+                bad += 1
+                print("round {round}: {e.message}")
+        end
+        if dec.table_size() == enc.table_size() and dec.table_len() == enc.table_len()
+            tables_equal += 1
+        end
+    end
+    check("1000 lists round trip", bad == 0)
+    check("tables stay in step", tables_equal == 1000)
+end
+
+func main()
+    test_ints()
+    test_huffman()
+    test_vectors(sys.env("HPACK_VECTORS") ?? "tests/data/hpack/vectors.txt")
+    test_errors()
+    test_list_size()
+    test_never_indexed()
+    test_roundtrip()
+    if fails == 0
+        print("hpack ok {checks}")
+    else
+        print("hpack FAILED {fails} of {checks}")
+    end
+end

@@ -1,0 +1,15 @@
+get: 200 '42 1'
+version: 200 'HTTP/2 true localhost:8443'
+headers: 200 '1|zila-web|*/*|GET'
+cookies: 2 one=1; Path=/; HttpOnly; SameSite=Lax | two=2; Path=/; HttpOnly; SameSite=Lax | set-cookie header: one=1; Path=/; HttpOnly; SameSite=Lax, two=2; Path=/; HttpOnly; SameSite=Lax
+head: 200 body 0 content-length 3
+redirect (not followed here): 302 'moved'
+not found: 404 '{"error":"not found"}'
+post: 200 '5 text/plain 5'
+post empty: 200 '0 - 0'
+post 300000 bytes: 200 '300000 text/plain 300000'
+big: 200 3145728 bytes, intact: true
+max_response: error the response is larger than max_response
+producer error: error HTTP/2: INTERNAL_ERROR: the server reset the stream
+bad header: error the header 'X-Bad' has a line break or NUL in its value
+refused: error HTTP/2: REFUSED_STREAM: the server reset the stream

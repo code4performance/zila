@@ -1,0 +1,111 @@
+// The minimal HTTP/2 client (add-web-http2 task 6.1) run against the server's connection over
+// memory: no socket, TLS or ALPN involved (those are in tests/web.rs).
+
+func chan_fill(ch: Channel<text>) -> func(long) -> text or error
+    return func(ms)
+        return ch.receive()
+    end
+end
+
+func chan_send(ch: Channel<text>) -> func(text) -> error
+    return func(data)
+        ch.send(data)
+        return
+    end
+end
+
+func chan_close(ch: Channel<text>) -> func()
+    return func()
+        ch.send("")
+    end
+end
+
+func client_run(app: Server, opts: ClientOptions, method: Method, url: text, headers: Map<text, text>, body: text) -> ClientResponse or error
+    let to_srv = channel(text)
+    let to_cli = channel(text)
+    spawn h2_serve(context_of(app), true, chan_fill(to_srv), chan_send(to_cli), chan_close(to_cli))
+    let u = try parse_url(url)
+    let r = h2_client_exchange(chan_fill(to_cli), chan_send(to_srv), opts, method, u, headers, body)
+    to_srv.send("")
+    return r
+end
+
+func show_result(label: text, app: Server, opts: ClientOptions, method: Method, url: text, headers: Map<text, text>, body: text)
+    match client_run(app, opts, method, url, headers, body)
+        ok(res) ->
+            var b = res.body
+            if b.len > 60
+                b = "{res.body.len} bytes"
+            end
+            print("{label}: {res.status} '{b}'")
+        err(e) -> print("{label}: error {e.message}")
+    end
+end
+
+func main()
+    let app = echo_server()
+    app.get("/big", func(req)
+        return text(200, text.repeat("0123456789abcdef", 196608))
+    end)
+    app.get("/redirect", func(req)
+        return text(302, "moved").with_header("Location", "/users/1")
+    end)
+    app.get("/fail", func(req)
+        return stream(200, "text/plain", func(w)
+            try w.write("partial")
+            return error(errors.Other, "boom")
+        end)
+    end)
+    app.get("/echo-headers", func(req)
+        return text(200, "{req.header("x-one") ?? "-"}|{req.header("user-agent") ?? "-"}|{req.header("accept") ?? "-"}|{req.method.name()}")
+    end)
+    app.post("/length", func(req)
+        return text(200, "{req.body.len} {req.header("content-type") ?? "-"} {req.header("content-length") ?? "-"}")
+    end)
+    let none: Map<text, text> = {}
+    let opts = client_options()
+
+    show_result("get", app, opts, Get, "https://localhost/users/42?x=1", none, "")
+    show_result("version", app, opts, Get, "https://localhost:8443/version", none, "")
+    var hs: Map<text, text> = {}
+    hs["X-One"] = "1"
+    hs["Connection"] = "close"
+    hs["Host"] = "other.example"
+    show_result("headers", app, opts, Get, "https://localhost/echo-headers", hs, "")
+
+    // cookies, headers and the HEAD request
+    match client_run(app, opts, Get, "https://localhost/cookies", none, "")
+        ok(r) -> print("cookies: {r.cookies.len} {r.cookies[0]} | {r.cookies[1]} | set-cookie header: {r.headers.get("set-cookie", "-")}")
+        err(e) -> print("cookies: error {e.message}")
+    end
+    match client_run(app, opts, Head, "https://localhost/users/1", none, "")
+        ok(r) -> print("head: {r.status} body {r.body.len} content-length {r.header("Content-Length") ?? "-"}")
+        err(e) -> print("head: error {e.message}")
+    end
+    show_result("redirect (not followed here)", app, opts, Get, "https://localhost/redirect", none, "")
+    show_result("not found", app, opts, Get, "https://localhost/nothing", none, "")
+
+    // bodies: small, and larger than the initial window (the client waits for WINDOW_UPDATE)
+    var ct: Map<text, text> = {}
+    ct["Content-Type"] = "text/plain"
+    show_result("post", app, opts, Post, "https://localhost/length", ct, "hello")
+    show_result("post empty", app, opts, Post, "https://localhost/length", none, "")
+    show_result("post 300000 bytes", app, opts, Post, "https://localhost/length", ct, text.repeat("u", 300000))
+    // a response larger than the stream window: the client returns credit as it reads
+    match client_run(app, opts, Get, "https://localhost/big", none, "")
+        ok(r) -> print("big: {r.status} {r.body.len} bytes, intact: {r.body == text.repeat("0123456789abcdef", 196608)}")
+        err(e) -> print("big: error {e.message}")
+    end
+    var small = client_options()
+    small.max_response = 1000
+    show_result("max_response", app, small, Get, "https://localhost/big", none, "")
+    show_result("producer error", app, opts, Get, "https://localhost/fail", none, "")
+    var bad: Map<text, text> = {}
+    bad["X-Bad"] = "a@@nb"
+    show_result("bad header", app, opts, Get, "https://localhost/", bad, "")
+
+    // the server refuses new streams (it is stopping): the client gets an error, not a hang
+    let refusing = echo_server()
+    refusing.max_streams = 0
+    show_result("refused", refusing, opts, Get, "https://localhost/users/1", none, "")
+end

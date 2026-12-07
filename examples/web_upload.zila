@@ -1,0 +1,49 @@
+// Forms and uploads on `use web`: a handler that reads a multipart form, and a client that posts one.
+//
+//   zila examples/web_upload.zila -o web_upload.exe
+//
+// `web.read_form` understands `application/x-www-form-urlencoded` and `multipart/form-data` and
+// answers 415 for anything else. The file name it gives is safe to join to a directory (no path,
+// no control characters); `raw_filename` is what the client sent. A body with more than
+// `max_parts` parts or a text field over `max_field` bytes is a 413. `web.multipart` builds the
+// body for the client side.
+
+package main
+
+use web
+
+func main() -> error
+    var app = web.server(port: 0)
+    app.max_parts = 16
+    app.post("/upload", func(req)
+        let form = try web.read_form(req)
+        let doc = form.file("doc")
+        if doc == nil
+            return web.text(400, "send a file named doc")
+        end
+        let f = doc ?? web.FormFile { name: "", filename: "", raw_filename: "", content_type: "", data: "" }
+        return web.text(200, "{form.value("title") ?? "untitled"}: {f.filename} ({f.content_type}, {f.data.len} bytes)")
+    end)
+    let running = try app.start()
+    let url = "http://127.0.0.1:{running.port}/upload"
+
+    let body = try web.multipart([
+            web.field("title", "Report"),
+            web.upload("doc", "../../report.txt", "hello, upload", "text/plain")
+        ])
+    var headers: Map<text, text> = {}
+    headers["Content-Type"] = body.content_type
+    let sent = try web.request(web.Post, url, headers, body.body)
+    print("multipart: {sent.status} {sent.body}")
+
+    var plain: Map<text, text> = {}
+    plain["title"] = "no file"
+    headers["Content-Type"] = "application/x-www-form-urlencoded"
+    let urlencoded = try web.request(web.Post, url, headers, web.form_text(plain))
+    print("urlencoded: {urlencoded.status} {urlencoded.body}")
+
+    let wrong = try web.post(url, "title=x")
+    print("text/plain: {wrong.status}")
+    running.stop()
+    return
+end

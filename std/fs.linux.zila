@@ -134,6 +134,26 @@ pub async func write(path: text, data: text) -> error
     return
 end
 
+// The size of a file in bytes.
+pub async func size(path: text) -> long or error
+    let f = try open_file_mode(path, 0)
+    let n = try file_size(f, path)
+    f.close()
+    return n
+end
+
+// Deletes a file. A file that is not there is a `NotFound` error.
+pub async func remove(path: text) -> error
+    var r: long = 0
+    unsafe
+        r = sys.syscall(87, long(c.cstr(path)), 0, 0, 0, 0, 0)
+    end
+    if sys.failed(r)
+        return sys.error_for(r, path)
+    end
+    return
+end
+
 // ---- buffered reading and writing ----
 
 // Reads a file in pieces of 64 KiB and hands it out by lines or bytes.

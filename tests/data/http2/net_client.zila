@@ -1,0 +1,52 @@
+let ca = "@DIR@/ca.pem"
+var app = web.server(port: 0, host: "127.0.0.1")
+try app.tls("@DIR@/server.pem", "@DIR@/server.key")
+app.get("/v", func(req)
+    return web.text(200, "{req.version}")
+end)
+app.get("/go", func(req)
+    return web.text(302, "moved").with_header("Location", "/v")
+end)
+app.post("/len", func(req)
+    return web.text(200, "{req.version} {req.body.len}")
+end)
+let up = try app.start()
+let none: Map<text, text> = {}
+var co = web.client_options()
+co.ca_file = ca
+co.http2 = true
+// the HTTP/2 client against the local HTTPS server: the handler sees HTTP/2
+let r = try web.request_with(co, web.Get, "https://localhost:{up.port}/v", none, "")
+print("{r.status} {r.body}")
+// redirects are followed (one connection per request)
+let r2 = try web.request_with(co, web.Get, "https://localhost:{up.port}/go", none, "")
+print("{r2.status} {r2.body}")
+// a body larger than the initial window
+let r3 = try web.request_with(co, web.Post, "https://localhost:{up.port}/len", none, text.repeat("u", 200000))
+print("{r3.status} {r3.body}")
+// default unchanged: without http2 only http/1.1 is offered
+var plain_co = web.client_options()
+plain_co.ca_file = ca
+let r4 = try web.request_with(plain_co, web.Get, "https://localhost:{up.port}/v", none, "")
+print("{r4.status} {r4.body}")
+up.stop()
+// fallback: the server selects http/1.1
+var off = web.server(port: 0, host: "127.0.0.1")
+try off.tls("@DIR@/server.pem", "@DIR@/server.key")
+off.http2 = false
+off.get("/v", func(req)
+    return web.text(200, "{req.version}")
+end)
+let u2 = try off.start()
+let r5 = try web.request_with(co, web.Get, "https://localhost:{u2.port}/v", none, "")
+print("{r5.status} {r5.body}")
+u2.stop()
+// http:// with http2 on is plain HTTP/1.1
+var pl = web.server(port: 0, host: "127.0.0.1")
+pl.get("/v", func(req)
+    return web.text(200, "{req.version}")
+end)
+let u3 = try pl.start()
+let r6 = try web.request_with(co, web.Get, "http://127.0.0.1:{u3.port}/v", none, "")
+print("{r6.status} {r6.body}")
+u3.stop()

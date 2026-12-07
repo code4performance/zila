@@ -1,0 +1,45 @@
+let ca = "@DIR@/ca.pem"
+var app = web.server(port: 0, host: "127.0.0.1")
+try app.tls("@DIR@/server.pem", "@DIR@/server.key")
+app.get("/v", func(req)
+    return web.text(200, "{req.version} {req.secure}")
+end)
+let up = try app.start()
+// a client that offers h2 gets HTTP/2 and the handler sees it
+let c = try h2_open(up.port, ["h2", "http/1.1"], ca)
+print(c.proto)
+try h2_start(c)
+try h2_send(c, h2_headers(c, 1, "GET", "/v", [], true))
+print(try h2_exchange(c, 1))
+// a client that offers only http/1.1 is served over HTTP/1.1
+var co = web.client_options()
+co.ca_file = ca
+let none: Map<text, text> = {}
+let r = try web.request_with(co, web.Get, "https://localhost:{up.port}/v", none, "")
+print("{r.status} {r.body}")
+let d = try h2_open(up.port, ["http/1.1"], ca)
+print(d.proto)
+// bad preface: SETTINGS, then GOAWAY with PROTOCOL_ERROR
+let e = try h2_open(up.port, ["h2"], ca)
+try h2_send(e, "GET / HTTP/1.1 followed by more bytes than a preface")
+print(try h2_exchange(e, 1))
+up.stop()
+// http2 switched off after tls(): h2 is not offered
+var off = web.server(port: 0, host: "127.0.0.1")
+try off.tls("@DIR@/server.pem", "@DIR@/server.key")
+off.http2 = false
+off.get("/v", func(req)
+    return web.text(200, "{req.version}")
+end)
+let u2 = try off.start()
+let f = try h2_open(u2.port, ["h2", "http/1.1"], ca)
+print(f.proto)
+let r2 = try web.request_with(co, web.Get, "https://localhost:{u2.port}/v", none, "")
+print(r2.body)
+u2.stop()
+// cleartext: the preface to a plain server is a malformed HTTP/1.1 request
+var plain = web.server(port: 0, host: "127.0.0.1")
+let pu = try plain.start()
+let reply = try raw(pu.port, web.h2_preface())
+print(reply.slice(0, 12))
+pu.stop()

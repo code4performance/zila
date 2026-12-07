@@ -1,0 +1,170 @@
+# RFC 7541 appendix C vectors, read by the HPACK tests.
+#   int PREFIX VALUE HEX    an integer with an N-bit prefix (the unused high bits of the first byte are 0)
+#   seq NAME TABLE_SIZE     a connection: blocks decoded in order by one decoder with that table size limit
+#   block HEX               one header block; "huffman" says whether the RFC used Huffman for it
+#   field NAME=>VALUE       a decoded header field, in order
+#   table NAME=>VALUE       an entry of the dynamic table after the block, newest first
+#   size N                  the dynamic table size after the block
+#   end                     end of the block
+int 5 10 0a
+int 5 1337 1f9a0a
+int 8 42 2a
+seq C.2.1 4096
+block 400a637573746f6d2d6b65790d637573746f6d2d686561646572 plain
+field custom-key=>custom-header
+table custom-key=>custom-header
+size 55
+end
+endseq
+seq C.2.2 4096
+block 040c2f73616d706c652f70617468 plain
+field :path=>/sample/path
+size 0
+end
+endseq
+seq C.2.3 4096
+block 100870617373776f726406736563726574 plain
+field password=>secret
+size 0
+end
+endseq
+seq C.2.4 4096
+block 82 plain
+field :method=>GET
+size 0
+end
+endseq
+seq C.3 4096
+block 828684410f7777772e6578616d706c652e636f6d plain
+field :method=>GET
+field :scheme=>http
+field :path=>/
+field :authority=>www.example.com
+table :authority=>www.example.com
+size 57
+end
+block 828684be58086e6f2d6361636865 plain
+field :method=>GET
+field :scheme=>http
+field :path=>/
+field :authority=>www.example.com
+field cache-control=>no-cache
+table cache-control=>no-cache
+table :authority=>www.example.com
+size 110
+end
+block 828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565 plain
+field :method=>GET
+field :scheme=>https
+field :path=>/index.html
+field :authority=>www.example.com
+field custom-key=>custom-value
+table custom-key=>custom-value
+table cache-control=>no-cache
+table :authority=>www.example.com
+size 164
+end
+endseq
+seq C.4 4096
+block 828684418cf1e3c2e5f23a6ba0ab90f4ff huffman
+field :method=>GET
+field :scheme=>http
+field :path=>/
+field :authority=>www.example.com
+table :authority=>www.example.com
+size 57
+end
+block 828684be5886a8eb10649cbf huffman
+field :method=>GET
+field :scheme=>http
+field :path=>/
+field :authority=>www.example.com
+field cache-control=>no-cache
+table cache-control=>no-cache
+table :authority=>www.example.com
+size 110
+end
+block 828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf huffman
+field :method=>GET
+field :scheme=>https
+field :path=>/index.html
+field :authority=>www.example.com
+field custom-key=>custom-value
+table custom-key=>custom-value
+table cache-control=>no-cache
+table :authority=>www.example.com
+size 164
+end
+endseq
+seq C.5 256
+block 4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d plain
+field :status=>302
+field cache-control=>private
+field date=>Mon, 21 Oct 2013 20:13:21 GMT
+field location=>https://www.example.com
+table location=>https://www.example.com
+table date=>Mon, 21 Oct 2013 20:13:21 GMT
+table cache-control=>private
+table :status=>302
+size 222
+end
+block 4803333037c1c0bf plain
+field :status=>307
+field cache-control=>private
+field date=>Mon, 21 Oct 2013 20:13:21 GMT
+field location=>https://www.example.com
+table :status=>307
+table location=>https://www.example.com
+table date=>Mon, 21 Oct 2013 20:13:21 GMT
+table cache-control=>private
+size 222
+end
+block 88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31 plain
+field :status=>200
+field cache-control=>private
+field date=>Mon, 21 Oct 2013 20:13:22 GMT
+field location=>https://www.example.com
+field content-encoding=>gzip
+field set-cookie=>foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1
+table set-cookie=>foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1
+table content-encoding=>gzip
+table date=>Mon, 21 Oct 2013 20:13:22 GMT
+size 215
+end
+endseq
+seq C.6 256
+block 488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3 huffman
+field :status=>302
+field cache-control=>private
+field date=>Mon, 21 Oct 2013 20:13:21 GMT
+field location=>https://www.example.com
+table location=>https://www.example.com
+table date=>Mon, 21 Oct 2013 20:13:21 GMT
+table cache-control=>private
+table :status=>302
+size 222
+end
+block 4883640effc1c0bf huffman
+field :status=>307
+field cache-control=>private
+field date=>Mon, 21 Oct 2013 20:13:21 GMT
+field location=>https://www.example.com
+table :status=>307
+table location=>https://www.example.com
+table date=>Mon, 21 Oct 2013 20:13:21 GMT
+table cache-control=>private
+size 222
+end
+block 88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007 huffman
+field :status=>200
+field cache-control=>private
+field date=>Mon, 21 Oct 2013 20:13:22 GMT
+field location=>https://www.example.com
+field content-encoding=>gzip
+field set-cookie=>foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1
+table set-cookie=>foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1
+table content-encoding=>gzip
+table date=>Mon, 21 Oct 2013 20:13:22 GMT
+size 215
+end
+endseq

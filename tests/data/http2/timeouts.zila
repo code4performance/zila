@@ -1,0 +1,79 @@
+// Timeouts (add-web-http2 task 5.2): read_timeout per stream and per incomplete frame or header
+// block, idle_timeout per connection (also re-armed when the last stream ends while the reader is
+// already waiting).
+
+func main()
+    var app = echo_server()
+    app.read_timeout = 150
+    app.idle_timeout = 400
+
+    // a request that never finishes its body: answered 408 and reset with CANCEL after
+    // read_timeout, the other stream is unaffected
+    var c = fresh(app)
+    put(c, mkreq(c, 1, "POST", "/count", [hf("content-length", "100")], false))
+    put(c, h2_build_data(1, "just a bit", false))
+    put(c, rget(c, 3, "/users/3"))
+    show("slow request, at once", c)
+    await sleep(300)
+    show("slow request, later", c)
+    put(c, rget(c, 5, "/users/5"))
+    show("slow request, next stream", c)
+    // the last stream ended while the reader was waiting: idle_timeout counts from there
+    await sleep(100)
+    show("not idle yet", c)
+    print("closed: {c.w.done}")
+    await sleep(300)
+    show("idle", c)
+    print("closed: {c.w.done}")
+
+    // pings count as traffic: the connection stays open while the peer talks
+    c = fresh(app)
+    for i in 0..8
+        put(c, h2_build_ping("12345678", false))
+        await sleep(100)
+    end
+    let alive = collect(c)
+    print("pinging peer: {alive.len} frames, goaway: {alive.len > 8}")
+    print("closed: {c.w.done}")
+    await sleep(600)
+    show("silent after pings", c)
+    print("closed: {c.w.done}")
+
+    // half a frame that never completes
+    c = fresh(app)
+    put(c, h2_build_ping("12345678", false).__raw_slice(0, 5))
+    await sleep(300)
+    show("half a frame", c)
+    print("closed: {c.w.done}")
+
+    // a header block that never gets its CONTINUATION
+    c = fresh(app)
+    put(c, h2_build_headers(1, "abc", true, false))
+    await sleep(300)
+    show("unfinished block", c)
+    print("closed: {c.w.done}")
+
+    // a streamed route's upload that stalls fails on its next read (per-read timeout)
+    var up = echo_server()
+    up.read_timeout = 150
+    up.post_stream("/up", func(req)
+        var r = req.body_reader()
+        var total = 0
+        while true
+            match r.read(100)
+                ok(piece) ->
+                    if piece.len == 0
+                        return text(200, "read {total}")
+                    end
+                    total += piece.len
+                err(e) -> return text(408, "stalled after {total}")
+            end
+        end
+        return text(500, "unreachable")
+    end)
+    c = fresh(up)
+    put(c, mkreq(c, 1, "POST", "/up", [], false))
+    put(c, h2_build_data(1, "abcde", false))
+    await sleep(300)
+    show("stalled upload", c)
+end

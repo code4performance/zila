@@ -1,0 +1,57 @@
+// Server-sent events on `use web`: a handler that streams events as they happen, and a client that
+// reads them as they arrive.
+//
+//   zila examples/web_events.zila -o web_events.exe
+//
+// `web.sse(producer)` answers with `text/event-stream` and gives the producer an `EventWriter`.
+// Each event is sent at once (it is one chunk of a chunked response), so the client sees it when
+// it is written, not when the handler is done. A browser that reconnects sends `Last-Event-ID`,
+// which `req.last_event_id()` gives back: this handler starts after that number. `web.get_stream`
+// and `web.request_stream` return as soon as the head has arrived, with a reader for the body.
+
+package main
+
+use web
+use text
+
+func main() -> error
+    var app = web.server(port: 0)
+    app.get("/ticks", func(req)
+        var last = 0
+        match text.parse_int(req.last_event_id() ?? "0")
+            ok(n) -> last = n
+            err(e) -> last = 0
+        end
+        let first = last + 1
+        let after = last + 4
+        return web.sse(func(ev)
+            for i in first..after
+                try ev.id("{i}")
+                try ev.named("tick", "number {i}")
+                await sleep(100)
+            end
+            return
+        end)
+    end)
+    let running = try app.start()
+    let url = "http://127.0.0.1:{running.port}/ticks"
+
+    let res = try web.get_stream(url)
+    print("{res.status} {res.header("Content-Type") ?? "-"}")
+    while true
+        let piece = try res.reader.read(4096)
+        if piece.len == 0
+            break
+        end
+        print("got: {text.replace(text.trim(piece), "\n", " | ")}")
+    end
+
+    // a client that comes back after event 3 asks for the rest
+    var headers: Map<text, text> = {}
+    headers["Last-Event-ID"] = "3"
+    let again = try web.request_stream(web.client_options(), web.Get, url, headers, "")
+    let rest = try again.reader.read_all(65536)
+    print("after 3: {text.replace(text.trim(rest), "\n", " | ")}")
+    running.stop()
+    return
+end

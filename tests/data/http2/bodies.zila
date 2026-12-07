@@ -1,0 +1,128 @@
+func main()
+    var app = echo_server()
+    app.max_body = 4000000
+    app.post("/echo", func(req)
+        return text(200, req.body)
+    end)
+    app.post_stream("/total", func(req)
+        let rd = req.body_reader()
+        var n = 0
+        while true
+            let p = try rd.read(65536)
+            if p.len == 0
+                break
+            end
+            n += p.len
+            task.yield()
+        end
+        return text(200, "total {n}")
+    end)
+    app.post_stream("/late", func(req)
+        await sleep(300)
+        let body = try req.body_reader().read_all(-1)
+        return text(200, "late {body.len}")
+    end)
+    app.post_stream("/hang", func(req)
+        match req.body_reader().read_all(-1)
+            ok(b) -> logs.add("read {b.len}")
+            err(e) -> logs.add("read failed: {e.message}")
+        end
+        return text(200, "hang")
+    end)
+    app.post_stream("/remaining", func(req)
+        return text(200, "remaining {req.body_reader().remaining()}")
+    end)
+
+    // a buffered upload larger than the stream window: the server returns credit as it buffers
+    var c = fresh(app)
+    put(c, mkreq(c, 1, "POST", "/count", [hf("content-length", "2000000")], false))
+    let updates = send_body(c, 1, 2000000, 1048576)
+    show_kept("upload")
+    show("upload", c)
+    print("window updates needed: {updates > 0}")
+    // a small one
+    put(c, mkreq(c, 3, "POST", "/echo", [], false))
+    put(c, h2_build_data(3, "hello ", false))
+    put(c, h2_build_data(3, "world", true))
+    show("echo", c)
+    // padded DATA
+    put(c, mkreq(c, 5, "POST", "/echo", [], false))
+    put(c, h2_build_data(5, "padded", true, 7))
+    show("padded", c)
+    // trailers end the request
+    put(c, mkreq(c, 7, "POST", "/echo", [], false))
+    put(c, h2_build_data(7, "body", false))
+    put(c, h2_build_headers(7, hpack_encode(ref c.enc, [hf("x-trailer", "1")]), true, true))
+    show("trailers", c)
+
+    // body limits
+    var tiny = echo_server()
+    tiny.max_body = 1000
+    tiny.post("/count", func(req)
+        return text(200, "got {req.body.len}")
+    end)
+    c = fresh(tiny)
+    put(c, mkreq(c, 1, "POST", "/count", [hf("content-length", "5000")], false))
+    show("content-length above max_body", c)
+    put(c, mkreq(c, 3, "POST", "/count", [], false))
+    put(c, h2_build_data(3, text.repeat("x", 800), false))
+    put(c, h2_build_data(3, text.repeat("x", 800), false))
+    show("chunks above max_body", c)
+    put(c, h2_build_data(3, "late", true))
+    put(c, rget(c, 5, "/users/1"))
+    show("then", c)
+
+    // a streamed route: credit comes back only as the handler reads
+    c = fresh(app)
+    put(c, mkreq(c, 1, "POST", "/late", [], false))
+    for i in 0..37
+        put(c, h2_build_data(1, text.repeat("s", 16384), false))
+    end
+    await sleep(120)
+    show("before the handler reads", c)
+    await sleep(300)
+    show("after the handler read", c)
+    put(c, h2_build_data(1, "", true))
+    show("end of the body", c)
+
+    // a large streamed upload, the client obeying the windows
+    c = fresh(app)
+    put(c, mkreq(c, 1, "POST", "/total", [hf("content-length", "3145728")], false))
+    let n2 = send_body(c, 1, 3145728, 1048576)
+    show_kept("stream upload")
+    show("stream upload", c)
+    print("window updates needed: {n2 > 0}")
+
+    // remaining() of a counted body, and a response before the request is complete
+    c = fresh(app)
+    put(c, mkreq(c, 1, "POST", "/remaining", [hf("content-length", "1000")], false))
+    show("remaining", c)
+
+    // the client resets a stream the handler is reading
+    c = fresh(app)
+    put(c, mkreq(c, 1, "POST", "/hang", [], false))
+    put(c, h2_build_data(1, "partial", false))
+    settle()
+    put(c, h2_build_rst_stream(1, 8))
+    show("reset", c)
+    for l in logs
+        print("log: {l}")
+    end
+    logs = []
+
+    // a stalled upload: the read gives up after read_timeout
+    var impatient = echo_server()
+    impatient.read_timeout = 200
+    impatient.post_stream("/hang", func(req)
+        match req.body_reader().read_all(-1)
+            ok(b) -> return text(200, "read {b.len}")
+            err(e) -> return e
+        end
+        return text(200, "unreachable")
+    end)
+    c = fresh(impatient)
+    put(c, mkreq(c, 1, "POST", "/hang", [], false))
+    put(c, h2_build_data(1, "slow", false))
+    await sleep(400)
+    show("stalled upload", c)
+end

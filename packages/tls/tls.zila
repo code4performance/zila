@@ -11,7 +11,9 @@
 //   try await conn.write("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
 //   let reply = try await conn.read(4096)
 //
-// `read` returns empty text when the server closed the connection.
+// `read` returns empty text once the peer sent its close_notify (a clean end). A connection that
+// ends without one is an error, `TLS: connection closed without close_notify`: the data may have
+// been cut. `close()` sends close_notify before closing the socket.
 //
 //   tls.connect_with(host, port, tls.Options{ alpn: ["tds/8.0"], require_alpn: false, ca_file: "" })
 //   tls.upgrade(conn, host)       // start TLS on a connection that already exchanged plain bytes
@@ -19,6 +21,16 @@
 // `alpn` offers application protocols (`conn.protocol()` is the one the server chose, or empty
 // text); `ca_file` is a PEM file of extra certificate authorities trusted for that one connection
 // (the system's are still trusted, and the chain and host name are always checked).
+//
+// A server (SChannel can only use a key that CNG stores by name, so `server_config` keeps the key
+// in the user's CNG key container under a random `zila-tls-...` name and deletes it when the
+// configuration is dropped; a program killed before that leaves the key behind):
+//
+//   let config = try tls.server_config("cert.pem", "key.pem", tls.ServerOptions{ alpn: ["h2", "http/1.1"] })
+//   let raw = try await listener.accept()
+//   let conn = try await tls.accept(raw, config)     // closes raw when the handshake fails
+//
+// `conn.reader()` and `conn.writer()` give the buffered reader and writer of `net.Conn`.
 // =====================================================================
 
 package tls
@@ -30,6 +42,7 @@ use net
 use text
 use crypto
 use fs
+use bufio
 
 #[c_layout]
 type SchannelCred = record
@@ -91,6 +104,21 @@ extern "system" func DecryptMessage(ctx: *u8, message: *u8, seq: u32, qop: *u8) 
 extern "system" func FreeContextBuffer(p: *u8) -> u32
 extern "system" func DeleteSecurityContext(ctx: *u8) -> u32
 extern "system" func FreeCredentialsHandle(handle: *u8) -> u32
+extern "system" func AcceptSecurityContext(cred: *u8, ctx: *u8, input: *u8, requested: u32, rep: u32, new_ctx: *u8, output: *u8, attrs: *u8, expiry: *u8) -> u32
+extern "system" func ApplyControlToken(ctx: *u8, desc: *u8) -> u32
+
+#[link("ncrypt")]
+extern "system" func NCryptOpenStorageProvider(provider: *u8, name: *u8, flags: u32) -> u32
+extern "system" func NCryptImportKey(provider: usize, import_key: usize, blob_type: *u8, params: *u8, key: *u8, data: *u8, length: u32, flags: u32) -> u32
+extern "system" func NCryptDeleteKey(key: usize, flags: u32) -> u32
+extern "system" func NCryptFreeObject(handle: usize) -> u32
+
+#[link("kernel32")]
+extern "system" func CreateFileA(name: *u8, access: u32, share: u32, security: usize, disposition: u32, flags: u32, template: usize) -> usize
+extern "system" func GetFileSizeEx(file: usize, size: *long) -> i32
+extern "system" func ReadFile(file: usize, buffer: *u8, count: u32, done: *long, overlapped: usize) -> i32
+extern "system" func CloseHandle(handle: usize) -> i32
+extern "system" func GetLastError() -> u32
 
 #[link("crypt32")]
 extern "system" func CertOpenStore(provider: usize, encoding: u32, prov: usize, flags: u32, para: *u8) -> usize
@@ -102,6 +130,8 @@ extern "system" func CertGetCertificateChain(engine: usize, cert: usize, time: *
 extern "system" func CertFreeCertificateChain(chain: usize)
 extern "system" func CertVerifyCertificateChainPolicy(policy: usize, chain: usize, para: *u8, status: *u8) -> i32
 extern "system" func CertFreeCertificateContext(cert: usize) -> i32
+extern "system" func CertVerifyTimeValidity(time: *u8, info: *u8) -> i32
+extern "system" func CertSetCertificateContextProperty(cert: usize, property: u32, flags: u32, data: *u8) -> i32
 
 let SEC_E_OK = 0
 let SEC_I_CONTINUE_NEEDED = 0x00090312
@@ -119,15 +149,25 @@ let SECPKG_ATTR_APPLICATION_PROTOCOL = 35
 let ISC_MANUAL_VALIDATION = 0x80000
 let CERT_E_UNTRUSTEDROOT: long = 0x800B0109
 let CERT_E_CHAINING: long = 0x800B010A
+let GENERIC_READ: long = 0x80000000
 let SECBUFFER_STREAM_TRAILER = 6
 let SECBUFFER_STREAM_HEADER = 7
 let SECPKG_ATTR_STREAM_SIZES = 4
 let SECPKG_CRED_OUTBOUND = 2
+let SECPKG_CRED_INBOUND = 1
+// SEQUENCE_DETECT | REPLAY_DETECT | CONFIDENTIALITY | ALLOCATE_MEMORY | EXTENDED_ERROR | STREAM
+let ASC_REQUEST = 0x1811C
+// SP_PROT_TLS1_2_SERVER, SP_PROT_TLS1_3_SERVER
+let SP_SERVER_TLS12 = 0x400
+let SP_SERVER_TLS13 = 0x1000
+// SCH_CRED_NO_SYSTEM_MAPPER | SCH_CRED_NO_DEFAULT_CREDS | SCH_USE_STRONG_CRYPTO
+let SERVER_CRED_FLAGS = 0x400012
 // SEQUENCE_DETECT | REPLAY_DETECT | CONFIDENTIALITY | ALLOCATE_MEMORY | STREAM
 let ISC_REQUEST = 0x811C
 // SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_DEFAULT_CREDS
 let CRED_FLAGS = 0x400010
 let PACKAGE = "Microsoft Unified Security Protocol Provider"
+let KSP_NAME = "Microsoft Software Key Storage Provider"
 
 // An open TLS connection. Releases its security context when the last
 // reference goes away.
@@ -142,6 +182,9 @@ pub type Conn = record
     proto: text
     pub ready: bool
     pub open: bool
+    has_ctx: bool
+    server: bool
+    keep: ServerConfig
 end
 
 pub func (ref conn: Conn) drop()
@@ -149,11 +192,12 @@ pub func (ref conn: Conn) drop()
 end
 
 func release(ref conn: Conn)
-    if conn.ready
+    conn.ready = false
+    if conn.has_ctx
         unsafe
             DeleteSecurityContext(&conn.ctx)
         end
-        conn.ready = false
+        conn.has_ctx = false
     end
     if conn.open
         unsafe
@@ -216,6 +260,39 @@ end
 // The application protocol the server selected through ALPN, or empty text.
 pub func (conn: Conn) protocol() -> text
     return conn.proto
+end
+
+// The ALPN extension as SChannel wants it: SEC_APPLICATION_PROTOCOLS { lists size, { extension
+// kind 2, size, names } }, the names each with a length byte.
+func alpn_size(list: []text) -> long
+    var total: long = 0
+    for n in list
+        total += 1 + long(n.len)
+    end
+    return 10 + total
+end
+
+func alpn_ext(list: []text) -> sys.Buf
+    let size = alpn_size(list)
+    let b = sys.buffer(size)
+    let names = size - 10
+    wr32(b.ptr, 0, 4 + 2 + names)
+    wr32(b.ptr, 4, 2)
+    unsafe
+        b.ptr[8] = u8(names bitand 255)
+        b.ptr[9] = u8((names >> 8) bitand 255)
+    end
+    var at: long = 10
+    for n in list
+        unsafe
+            b.ptr[at] = u8(long(n.len))
+            for i in 0..n.len
+                b.ptr[at + 1 + i] = n.byte(i)
+            end
+        end
+        at += 1 + long(n.len)
+    end
+    return b
 end
 
 func wr32(p: *u8, off: long, v: long)
@@ -421,34 +498,17 @@ async func handshake(raw: net.Conn, host: text, opts: Options) -> Conn or error
             return error(errors.InvalidInput, "TLS: the CA file {opts.ca_file} holds no certificate")
         end
     end
-    // the ALPN extension: SEC_APPLICATION_PROTOCOLS { lists size, { extension kind 2, size, names } }
     var alpn_len: long = 0
     var alpn_buf = sys.buffer(1)
     if opts.alpn.len > 0
-        var names: []long = []
-        for n in opts.alpn
-            names.add(long(n.len))
-            for i in 0..n.len
-                names.add(long(n.byte(i)))
-            end
-        end
-        alpn_len = 4 + 4 + 2 + long(names.len)
-        alpn_buf = sys.buffer(alpn_len)
-        wr32(alpn_buf.ptr, 0, 4 + 2 + long(names.len))
-        wr32(alpn_buf.ptr, 4, 2)
-        unsafe
-            alpn_buf.ptr[8] = u8(long(names.len) bitand 255)
-            alpn_buf.ptr[9] = u8((long(names.len) >> 8) bitand 255)
-            for i in 0..names.len
-                alpn_buf.ptr[10 + i] = u8(names[i])
-            end
-        end
+        alpn_len = alpn_size(opts.alpn)
+        alpn_buf = alpn_ext(opts.alpn)
     end
     var isc_flags = ISC_REQUEST
     if opts.ca_file != ""
         isc_flags = ISC_REQUEST bitor ISC_MANUAL_VALIDATION
     end
-    let conn = Conn{ raw: raw, cred: sys.Scratch{}, ctx: sys.Scratch{}, sizes: Sizes{}, pending: "", plain: "", proto: "", ready: false, open: false }
+    let conn = Conn{ raw: raw, cred: sys.Scratch{}, ctx: sys.Scratch{}, sizes: Sizes{}, pending: "", plain: "", proto: "", ready: false, open: false, has_ctx: false, server: false, keep: empty_config() }
     let cred = SchannelCred{}
     cred.version = u32(4)
     cred.flags = u32(CRED_FLAGS)
@@ -494,6 +554,7 @@ async func handshake(raw: net.Conn, host: text, opts: Options) -> Conn or error
             end
         end
         if first and (rc == SEC_I_CONTINUE_NEEDED or rc == SEC_E_OK)
+            conn.has_ctx = true
             conn.ready = true
         end
         first = false
@@ -559,8 +620,6 @@ pub async func (conn: Conn) write(data: text) -> error
     if not conn.ready
         return error(errors.Closed, "write: the connection is closed")
     end
-    let header = long(conn.sizes.header)
-    let trailer = long(conn.sizes.trailer)
     let most = long(conn.sizes.max_message)
     var done: long = 0
     while done < data.len
@@ -568,37 +627,46 @@ pub async func (conn: Conn) write(data: text) -> error
         if n > most
             n = most
         end
-        let b = sys.buffer(header + n + trailer)
-        put_text(b.ptr + header, data, done, n)
-        let bufs = Bufs{}
-        bufs.cb0 = conn.sizes.header
-        bufs.kind0 = u32(SECBUFFER_STREAM_HEADER)
-        bufs.p0 = b.ptr
-        bufs.cb1 = u32(n)
-        bufs.kind1 = u32(SECBUFFER_DATA)
-        bufs.p1 = b.ptr + header
-        bufs.cb2 = conn.sizes.trailer
-        bufs.kind2 = u32(SECBUFFER_STREAM_TRAILER)
-        bufs.p2 = b.ptr + header + n
-        bufs.kind3 = u32(SECBUFFER_EMPTY)
-        let desc = Desc{}
-        desc.count = u32(4)
-        var rc: long = 0
-        unsafe
-            desc.bufs = &bufs
-            rc = code_of(EncryptMessage(&conn.ctx, u32(0), &desc, u32(0)))
-        end
-        if rc != SEC_E_OK
-            return sys.error_for(rc, "TLS: cannot encrypt")
-        end
-        let total = long(bufs.cb0) + long(bufs.cb1) + long(bufs.cb2)
-        try await conn.raw.write(c.from_bytes(b.ptr, total))
+        let sealed = try seal(ref conn, data, done, n)
+        try await conn.raw.write(sealed)
         done += n
     end
     return
 end
 
-// Receives up to `max` bytes; empty text means the server closed the connection.
+// Encrypts `n` bytes of `data` from `from` (at most one record) into the bytes to send.
+func seal(ref conn: Conn, data: text, from: long, n: long) -> text or error
+    let header = long(conn.sizes.header)
+    let trailer = long(conn.sizes.trailer)
+    let b = sys.buffer(header + n + trailer)
+    put_text(b.ptr + header, data, from, n)
+    let bufs = Bufs{}
+    bufs.cb0 = conn.sizes.header
+    bufs.kind0 = u32(SECBUFFER_STREAM_HEADER)
+    bufs.p0 = b.ptr
+    bufs.cb1 = u32(n)
+    bufs.kind1 = u32(SECBUFFER_DATA)
+    bufs.p1 = b.ptr + header
+    bufs.cb2 = conn.sizes.trailer
+    bufs.kind2 = u32(SECBUFFER_STREAM_TRAILER)
+    bufs.p2 = b.ptr + header + n
+    bufs.kind3 = u32(SECBUFFER_EMPTY)
+    let desc = Desc{}
+    desc.count = u32(4)
+    var rc: long = 0
+    unsafe
+        desc.bufs = &bufs
+        rc = code_of(EncryptMessage(&conn.ctx, u32(0), &desc, u32(0)))
+    end
+    if rc != SEC_E_OK
+        return sys.error_for(rc, "TLS: cannot encrypt")
+    end
+    let total = long(bufs.cb0) + long(bufs.cb1) + long(bufs.cb2)
+    return c.from_bytes(b.ptr, total)
+end
+
+// Receives up to `max` bytes; empty text means the peer sent close_notify (a clean end), and the
+// error `TLS: connection closed without close_notify` that the socket ended before it did.
 pub async func (conn: Conn) read(max: long) -> text or error
     while true
         if conn.plain.len > 0
@@ -672,7 +740,7 @@ pub async func (conn: Conn) read(max: long) -> text or error
                 if conn.pending.len > 0
                     return error(errors.ConnectionReset, "TLS: the connection was cut off")
                 end
-                return ""
+                return error(errors.Io, "TLS: connection closed without close_notify")
             end
             conn.pending = conn.pending + more
         end
@@ -680,8 +748,899 @@ pub async func (conn: Conn) read(max: long) -> text or error
     return ""
 end
 
-// Closes the connection now.
+// Sends close_notify (without waiting for the peer's) and closes the connection now.
 pub async func (conn: Conn) close()
+    if conn.ready
+        let token = shutdown_token(ref conn)
+        if token.len > 0
+            // best effort: the peer may be gone already
+            let sent = await conn.raw.write(token)
+        end
+    end
     release(ref conn)
     await conn.raw.close()
+end
+
+// =====================================================================
+// Server side
+// =====================================================================
+
+// What `server_config` takes besides the files: `alpn` is the server's list of application
+// protocols in preference order (empty: no ALPN).
+pub type ServerOptions = record
+    pub alpn: []text
+end
+
+// A certificate chain and its private key, loaded once and shared by every connection that
+// `accept` runs with it. SChannel can only use a key that CNG stores by name, so the key lives in
+// the user's CNG key container under a random name (`zila-tls-...`) for as long as the
+// configuration does, and `drop` deletes it.
+#[shared]
+pub type ServerConfig = record
+    pub alpn: []text
+    cred: sys.Scratch
+    has_cred: bool
+    cert: usize
+    store: usize
+    key: usize
+    name_buf: sys.Buf
+end
+
+pub func (ref cfg: ServerConfig) drop()
+    if cfg.has_cred
+        unsafe
+            FreeCredentialsHandle(&cfg.cred)
+        end
+        cfg.has_cred = false
+    end
+    if cfg.cert != usize(0)
+        unsafe
+            CertFreeCertificateContext(cfg.cert)
+        end
+        cfg.cert = usize(0)
+    end
+    if cfg.store != usize(0)
+        unsafe
+            CertCloseStore(cfg.store, u32(0))
+        end
+        cfg.store = usize(0)
+    end
+    if cfg.key != usize(0)
+        unsafe
+            NCryptDeleteKey(cfg.key, u32(0))
+        end
+        cfg.key = usize(0)
+    end
+end
+
+func empty_config() -> ServerConfig
+    return ServerConfig{ alpn: [], cred: sys.Scratch{}, has_cred: false, cert: usize(0), store: usize(0), key: usize(0), name_buf: sys.buffer(1) }
+end
+
+// Reads a whole file now (the files of `server_config` are read once, at startup).
+func read_file_sync(path: text) -> text or error
+    var h = usize(0)
+    unsafe
+        h = CreateFileA(c.cstr(path), u32(GENERIC_READ), u32(1), usize(0), u32(3), u32(0x80), usize(0))
+    end
+    if long(h) == -1
+        var code: long = 0
+        unsafe
+            code = long(GetLastError())
+        end
+        return sys.error_for(code, path)
+    end
+    let size = sys.Scratch{}
+    var ok: long = 0
+    unsafe
+        ok = long(GetFileSizeEx(h, &size.a))
+    end
+    if ok == 0
+        unsafe
+            CloseHandle(h)
+        end
+        return error(errors.Io, "{path}: cannot read the file size")
+    end
+    let b = sys.buffer(size.a + 1)
+    var done: long = 0
+    let got = sys.Scratch{}
+    while done < size.a
+        var count = size.a - done
+        if count > 1048576
+            count = 1048576
+        end
+        unsafe
+            ok = long(ReadFile(h, b.ptr + done, u32(count), &got.a, usize(0)))
+        end
+        if ok == 0 or got.a == 0
+            break
+        end
+        done += got.a
+    end
+    unsafe
+        CloseHandle(h)
+    end
+    var out = ""
+    unsafe
+        out = c.from_bytes(b.ptr, done)
+    end
+    return out
+end
+
+// ---- PEM and DER (just what a certificate and a private key need) ----
+
+type PemBlock = record
+    label: text
+    der: text
+end
+
+// Every `-----BEGIN x-----` block of `pem`, decoded.
+func pem_blocks(pem: text) -> []PemBlock
+    var out: []PemBlock = []
+    var from = 0
+    while true
+        let a = text.index_from(pem, "-----BEGIN ", from)
+        if a < 0
+            break
+        end
+        let ls = a + 11
+        let le = text.index_from(pem, "-----", ls)
+        if le < 0
+            break
+        end
+        let label = pem.slice(ls, le)
+        let start = le + 5
+        let mark = "-----END " + label + "-----"
+        let z = text.index_from(pem, mark, start)
+        if z < 0
+            break
+        end
+        let body = text.replace(text.replace(text.replace(pem.slice(start, z), "\r", ""), "\n", ""), " ", "")
+        match crypto.base64_decode(body)
+            ok(der) -> out.add(PemBlock{ label: label, der: der })
+            err(e) -> from = z
+        end
+        from = z + mark.len
+    end
+    return out
+end
+
+// One DER element: its tag, where the header starts, where the content starts and its length.
+type Tlv = record
+    tag: long
+    pos: long
+    start: long
+    len: long
+end
+
+func bad_tlv() -> Tlv
+    return Tlv{ tag: -1, pos: 0, start: 0, len: 0 }
+end
+
+func der_at(d: text, pos: long) -> Tlv
+    let total = long(d.len)
+    if pos < 0 or pos + 2 > total
+        return bad_tlv()
+    end
+    let tag = long(d.byte(pos))
+    let b = long(d.byte(pos + 1))
+    var len = b
+    var start = pos + 2
+    if b >= 128
+        let n = b - 128
+        if n == 0 or n > 3 or pos + 2 + n > total
+            return bad_tlv()
+        end
+        len = 0
+        for i in 0..n
+            len = len * 256 + long(d.byte(pos + 2 + i))
+        end
+        start = pos + 2 + n
+    end
+    if start + len > total
+        return bad_tlv()
+    end
+    return Tlv{ tag: tag, pos: pos, start: start, len: len }
+end
+
+func der_next(d: text, t: Tlv) -> Tlv
+    return der_at(d, t.start + t.len)
+end
+
+func der_first(d: text, t: Tlv) -> Tlv
+    return der_at(d, t.start)
+end
+
+// The content of an element.
+func der_content(d: text, t: Tlv) -> text
+    return d.__raw_slice(t.start, t.start + t.len)
+end
+
+// The element with its header.
+func der_full(d: text, t: Tlv) -> text
+    return d.__raw_slice(t.pos, t.start + t.len)
+end
+
+func der_wrap(tag: long, body: text) -> text
+    var head: []long = [tag]
+    let n = long(body.len)
+    if n < 128
+        head.add(n)
+    else
+        if n < 256
+            head.add(129)
+            head.add(n)
+        else
+            if n < 65536
+                head.add(130)
+                head.add(n >> 8)
+                head.add(n bitand 255)
+            else
+                head.add(131)
+                head.add(n >> 16)
+                head.add((n >> 8) bitand 255)
+                head.add(n bitand 255)
+            end
+        end
+    end
+    return crypto.from_bytes(head) + body
+end
+
+// An INTEGER's content without leading zero bytes.
+func strip_zeros(v: text) -> text
+    var i = 0
+    while i < v.len - 1 and v.byte(i) == 0
+        i += 1
+    end
+    return v.__raw_slice(i, v.len)
+end
+
+func bit_length(v: text) -> long
+    if v.len == 0
+        return 0
+    end
+    var b = long(v.byte(0))
+    var n: long = 0
+    while b > 0
+        n += 1
+        b = b >> 1
+    end
+    return (long(v.len) - 1) * 8 + n
+end
+
+let OID_RSA = "2a864886f70d010101"
+let OID_EC = "2a8648ce3d0201"
+let OID_P256 = "2a8648ce3d030107"
+let OID_P384 = "2b81040022"
+
+// A public key as the library needs it to compare and check: kind 1 is RSA, 2 is ECDSA P-256 and
+// 3 is P-384, 0 is something else; `value` is the RSA modulus or the EC point.
+type KeyInfo = record
+    kind: long
+    bits: long
+    value: text
+end
+
+func key_kind(oid: text, params: text) -> long
+    if oid == OID_RSA
+        return 1
+    end
+    if oid == OID_EC
+        if params == OID_P256
+            return 2
+        end
+        if params == OID_P384
+            return 3
+        end
+    end
+    return 0
+end
+
+// Reads an AlgorithmIdentifier: the kind (see `KeyInfo`).
+func alg_kind(d: text, alg: Tlv) -> long
+    let oid = der_first(d, alg)
+    if oid.tag != 6
+        return 0
+    end
+    let param = der_next(d, oid)
+    var p = ""
+    if param.tag == 6
+        p = crypto.hex(der_content(d, param))
+    end
+    return key_kind(crypto.hex(der_content(d, oid)), p)
+end
+
+// The bytes of a BIT STRING without the "unused bits" byte.
+func bits_content(d: text, t: Tlv) -> text
+    return d.__raw_slice(t.start + 1, t.start + t.len)
+end
+
+// The key of a SubjectPublicKeyInfo.
+func spki_info(d: text, spki: Tlv) -> KeyInfo
+    let none = KeyInfo{ kind: 0, bits: 0, value: "" }
+    if spki.tag != 48
+        return none
+    end
+    let alg = der_first(d, spki)
+    let bits = der_next(d, alg)
+    if alg.tag != 48 or bits.tag != 3 or bits.len < 2
+        return none
+    end
+    let kind = alg_kind(d, alg)
+    if kind == 1
+        let k = der_at(d, bits.start + 1)
+        let n = der_first(d, k)
+        if n.tag != 2
+            return none
+        end
+        let m = strip_zeros(der_content(d, n))
+        return KeyInfo{ kind: 1, bits: bit_length(m), value: m }
+    end
+    if kind == 2 or kind == 3
+        return KeyInfo{ kind: kind, bits: 0, value: bits_content(d, bits) }
+    end
+    return none
+end
+
+// The public key of a certificate (DER).
+func cert_info(d: text) -> KeyInfo
+    let none = KeyInfo{ kind: 0, bits: 0, value: "" }
+    let cert = der_at(d, 0)
+    if cert.tag != 48
+        return none
+    end
+    let tbs = der_first(d, cert)
+    if tbs.tag != 48
+        return none
+    end
+    var t = der_first(d, tbs)
+    if t.tag == 160
+        t = der_next(d, t)
+    end
+    // t is the serial; then signature, issuer, validity, subject, and the public key
+    for i in 0..5
+        t = der_next(d, t)
+    end
+    return spki_info(d, t)
+end
+
+// The key of a PKCS#8 PrivateKeyInfo, with the public part to compare with the certificate's.
+func pkcs8_info(d: text) -> KeyInfo
+    let none = KeyInfo{ kind: 0, bits: 0, value: "" }
+    let root = der_at(d, 0)
+    if root.tag != 48
+        return none
+    end
+    let version = der_first(d, root)
+    let alg = der_next(d, version)
+    let octet = der_next(d, alg)
+    if alg.tag != 48 or octet.tag != 4
+        return none
+    end
+    let kind = alg_kind(d, alg)
+    let inner = der_at(d, octet.start)
+    if inner.tag != 48
+        return none
+    end
+    if kind == 1
+        let n = der_next(d, der_first(d, inner))
+        if n.tag != 2
+            return none
+        end
+        let m = strip_zeros(der_content(d, n))
+        return KeyInfo{ kind: 1, bits: bit_length(m), value: m }
+    end
+    if kind == 2 or kind == 3
+        var t = der_first(d, inner)
+        var point = ""
+        while t.tag >= 0
+            if t.tag == 161
+                let b = der_first(d, t)
+                if b.tag == 3 and b.len > 1
+                    point = bits_content(d, b)
+                end
+            end
+            t = der_next(d, t)
+        end
+        return KeyInfo{ kind: kind, bits: 0, value: point }
+    end
+    return none
+end
+
+// The private key of `pem` as PKCS#8 DER (PKCS#1 RSA and SEC1 EC keys are wrapped).
+func key_to_pkcs8(pem: text, file: text) -> text or error
+    for blk in pem_blocks(pem)
+        let d = blk.der
+        if blk.label == "ENCRYPTED PRIVATE KEY"
+            return error(errors.InvalidInput, "TLS: the key {file} is encrypted, which is not supported")
+        end
+        if blk.label == "PRIVATE KEY"
+            return d
+        end
+        if blk.label == "RSA PRIVATE KEY"
+            let alg = der_wrap(48, crypto.from_bytes([6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1]) + crypto.from_bytes([5, 0]))
+            return der_wrap(48, crypto.from_bytes([2, 1, 0]) + alg + der_wrap(4, d))
+        end
+        if blk.label == "EC PRIVATE KEY"
+            let root = der_at(d, 0)
+            let version = der_first(d, root)
+            let priv = der_next(d, version)
+            if root.tag != 48 or version.tag != 2 or priv.tag != 4
+                return error(errors.InvalidInput, "TLS: the key {file} is not a valid EC private key")
+            end
+            var curve = ""
+            var pubpart = ""
+            var t = der_next(d, priv)
+            while t.tag >= 0
+                if t.tag == 160
+                    let o = der_first(d, t)
+                    if o.tag == 6
+                        curve = der_full(d, o)
+                    end
+                end
+                if t.tag == 161
+                    pubpart = der_full(d, t)
+                end
+                t = der_next(d, t)
+            end
+            if curve == ""
+                return error(errors.InvalidInput, "TLS: the key {file} does not say which curve it uses")
+            end
+            let alg = der_wrap(48, crypto.from_bytes([6, 7, 42, 134, 72, 206, 61, 2, 1]) + curve)
+            let sec1 = der_wrap(48, der_full(d, version) + der_full(d, priv) + pubpart)
+            return der_wrap(48, crypto.from_bytes([2, 1, 0]) + alg + der_wrap(4, sec1))
+        end
+    end
+    return error(errors.InvalidInput, "TLS: the key file {file} holds no private key (PKCS#8, PKCS#1 RSA or SEC1 EC in PEM)")
+end
+
+// Imports a PKCS#8 key into the user's CNG key container under `name` (wide text); the handle.
+func import_key(pkcs8: text, file: text, name: sys.Buf, name_bytes: long) -> usize or error
+    let prov = sys.Scratch{}
+    var rc: long = 0
+    let provider_name = sys.wide(KSP_NAME)
+    unsafe
+        rc = code_of(NCryptOpenStorageProvider(&prov, provider_name.ptr, u32(0)))
+    end
+    if rc != SEC_E_OK
+        return sys.error_for(rc, "TLS: cannot open the Windows key storage provider")
+    end
+    let blob = sys.buffer(long(pkcs8.len))
+    put_text(blob.ptr, pkcs8, 0, long(pkcs8.len))
+    // NCryptBufferDesc { version, count, buffers } with one NCryptBuffer { size, type 45 (key name), data }
+    let desc = sys.buffer(16)
+    let buf = sys.buffer(16)
+    wr32(desc.ptr, 0, 0)
+    wr32(desc.ptr, 4, 1)
+    wr64(desc.ptr, 8, long(buf.ptr))
+    wr32(buf.ptr, 0, name_bytes)
+    wr32(buf.ptr, 4, 45)
+    wr64(buf.ptr, 8, long(name.ptr))
+    let key = sys.Scratch{}
+    let blob_type = sys.wide("PKCS8_PRIVATEKEY")
+    unsafe
+        // NCRYPT_SILENT_FLAG
+        rc = code_of(NCryptImportKey(usize(prov.a), usize(0), blob_type.ptr, desc.ptr, &key, blob.ptr, u32(pkcs8.len), u32(0x40)))
+        NCryptFreeObject(usize(prov.a))
+    end
+    if rc != SEC_E_OK
+        return sys.error_for(rc, "TLS: cannot import the key {file}")
+    end
+    return usize(key.a)
+end
+
+// Loads a PEM certificate chain (leaf first) and a PEM private key. Fails, naming the file, when
+// a file cannot be read or parsed, the key type is not supported (RSA of 2048 bits or more, ECDSA
+// P-256 or P-384), the key does not match the first certificate, or that certificate has expired.
+pub func server_config(cert_file: text, key_file: text, opts: ServerOptions) -> ServerConfig or error
+    let cert_pem = try read_file_sync(cert_file)
+    let key_pem = try read_file_sync(key_file)
+    var certs: []text = []
+    for blk in pem_blocks(cert_pem)
+        if blk.label == "CERTIFICATE"
+            certs.add(blk.der)
+        end
+    end
+    if certs.len == 0
+        return error(errors.InvalidInput, "TLS: the certificate file {cert_file} holds no certificate (PEM expected)")
+    end
+    let pkcs8 = try key_to_pkcs8(key_pem, key_file)
+    let key = pkcs8_info(pkcs8)
+    if key.kind == 0
+        return error(errors.Unsupported, "TLS: the key {key_file} is not supported (RSA of 2048 bits or more, ECDSA P-256 or P-384)")
+    end
+    if key.kind == 1 and key.bits < 2048
+        return error(errors.Unsupported, "TLS: the RSA key {key_file} has {key.bits} bits (2048 or more are needed)")
+    end
+    let leaf = cert_info(certs[0])
+    if leaf.kind == 0
+        return error(errors.Unsupported, "TLS: the certificate {cert_file} has a public key that is not supported (RSA, ECDSA P-256 or P-384)")
+    end
+    if leaf.kind != key.kind or key.value == "" or leaf.value != key.value
+        if leaf.kind == key.kind and key.value == ""
+            return error(errors.InvalidInput, "TLS: the key {key_file} holds no public key to check against the certificate {cert_file}")
+        end
+        return error(errors.InvalidInput, "TLS: the key {key_file} does not match the certificate {cert_file}")
+    end
+    let cfg = empty_config()
+    cfg.alpn = opts.alpn
+    cfg.store = memory_store()
+    if cfg.store == usize(0)
+        return error(errors.Io, "TLS: cannot create a certificate store")
+    end
+    let leaf_ctx = sys.Scratch{}
+    var first = true
+    for der in certs
+        let b = sys.buffer(long(der.len))
+        put_text(b.ptr, der, 0, long(der.len))
+        var added: long = 0
+        unsafe
+            if first
+                added = long(CertAddEncodedCertificateToStore(cfg.store, u32(1), b.ptr, u32(der.len), u32(4), &leaf_ctx))
+            else
+                added = long(CertAddEncodedCertificateToStore(cfg.store, u32(1), b.ptr, u32(der.len), u32(4), 0))
+            end
+        end
+        if added == 0
+            return error(errors.InvalidInput, "TLS: the certificate file {cert_file} holds a certificate that cannot be read")
+        end
+        first = false
+    end
+    cfg.cert = usize(leaf_ctx.a)
+    // validity: CertVerifyTimeValidity is -1 before the start and 1 after the end
+    let cp: *u8 = leaf_ctx.a
+    let info: *u8 = rd64(cp, 24)
+    var validity: long = 0
+    unsafe
+        validity = long(CertVerifyTimeValidity(0, info))
+    end
+    if validity > 0
+        return error(errors.InvalidInput, "TLS: the certificate {cert_file} has expired")
+    end
+    if validity < 0
+        return error(errors.InvalidInput, "TLS: the certificate {cert_file} is not valid yet")
+    end
+    // SChannel does its private key work outside this process, so the key must be a named one
+    // that CNG can find (an in-memory handle is not enough): `import_key` stores it under a random
+    // name and `drop` deletes it. Its name goes to the certificate as CERT_KEY_PROV_INFO.
+    let rnd = try crypto.random(8)
+    let key_name = sys.wide("zila-tls-" + crypto.hex(rnd))
+    cfg.name_buf = key_name
+    cfg.key = try import_key(pkcs8, key_file, key_name, long(2 * (9 + 16 + 1)))
+    let prov = sys.wide(KSP_NAME)
+    let info = sys.buffer(48)
+    wr64(info.ptr, 0, long(cfg.name_buf.ptr))
+    wr64(info.ptr, 8, long(prov.ptr))
+    // dwFlags: CRYPT_SILENT; dwKeySpec 0 (CNG)
+    wr32(info.ptr, 20, 64)
+    var attached: long = 0
+    unsafe
+        attached = long(CertSetCertificateContextProperty(cfg.cert, u32(2), u32(0), info.ptr))
+    end
+    if attached == 0
+        return error(errors.Io, "TLS: cannot attach the key {key_file} to the certificate")
+    end
+    // the credentials: TLS 1.2 and 1.3, falling back to 1.2 alone where 1.3 is unknown
+    let arr = sys.buffer(8)
+    wr64(arr.ptr, 0, long(cfg.cert))
+    let expiry = sys.Scratch{}
+    var rc: long = 0
+    var protocols = SP_SERVER_TLS12 bitor SP_SERVER_TLS13
+    for attempt in 0..2
+        let cred = SchannelCred{}
+        cred.version = u32(4)
+        cred.ccreds = u32(1)
+        cred.pacred = arr.ptr
+        cred.protocols = u32(protocols)
+        cred.flags = u32(SERVER_CRED_FLAGS)
+        unsafe
+            rc = code_of(AcquireCredentialsHandleA(0, c.cstr(PACKAGE), u32(SECPKG_CRED_INBOUND), 0, &cred, 0, 0, &cfg.cred, &expiry))
+        end
+        if rc == SEC_E_OK
+            break
+        end
+        protocols = SP_SERVER_TLS12
+    end
+    if rc != SEC_E_OK
+        return sys.error_for(rc, "TLS: cannot use the certificate {cert_file} and the key {key_file} for a server")
+    end
+    cfg.has_cred = true
+    return cfg
+end
+
+// Runs the server handshake on an accepted connection. On failure the connection is closed.
+pub async func accept(raw: net.Conn, config: ServerConfig) -> Conn or error
+    let r = await accept_handshake(raw, config)
+    match r
+        ok(conn) -> return conn
+        err(e) ->
+            await raw.close()
+            return error(e.kind, e.message)
+    end
+    return error(errors.Io, "TLS: unreachable")
+end
+
+async func accept_handshake(raw: net.Conn, config: ServerConfig) -> Conn or error
+    let conn = Conn{ raw: raw, cred: sys.Scratch{}, ctx: sys.Scratch{}, sizes: Sizes{}, pending: "", plain: "", proto: "", ready: false, open: false, has_ctx: false, server: true, keep: config }
+    conn.cred.a = config.cred.a
+    conn.cred.b = config.cred.b
+    var alpn_len: long = 0
+    var alpn_buf = sys.buffer(1)
+    if config.alpn.len > 0
+        alpn_len = alpn_size(config.alpn)
+        alpn_buf = alpn_ext(config.alpn)
+    end
+    var inbuf = ""
+    var first = true
+    var need_read = true
+    let attrs = sys.Scratch{}
+    let expiry = sys.Scratch{}
+    var rc: long = 0
+    while true
+        if need_read
+            let more = try await raw.read(16384)
+            if more.len == 0
+                release(ref conn)
+                return error(errors.ConnectionReset, "TLS handshake failed: the connection was closed")
+            end
+            inbuf = inbuf + more
+            need_read = false
+        end
+        let idesc = Desc{}
+        let ib = Bufs{}
+        ib.cb0 = u32(inbuf.len)
+        ib.kind0 = u32(SECBUFFER_TOKEN)
+        ib.p0 = c.cstr(inbuf)
+        ib.kind1 = u32(SECBUFFER_EMPTY)
+        idesc.count = u32(2)
+        if first and alpn_len > 0
+            ib.cb1 = u32(alpn_len)
+            ib.kind1 = u32(SECBUFFER_APPLICATION_PROTOCOLS)
+            ib.p1 = alpn_buf.ptr
+            ib.kind2 = u32(SECBUFFER_EMPTY)
+            idesc.count = u32(3)
+        end
+        let ob = Bufs{}
+        ob.kind0 = u32(SECBUFFER_TOKEN)
+        let odesc = Desc{}
+        odesc.count = u32(1)
+        unsafe
+            idesc.bufs = &ib
+            odesc.bufs = &ob
+            if first
+                rc = code_of(AcceptSecurityContext(&conn.cred, 0, &idesc, u32(ASC_REQUEST), u32(0), &conn.ctx, &odesc, &attrs, &expiry))
+            else
+                rc = code_of(AcceptSecurityContext(&conn.cred, &conn.ctx, &idesc, u32(ASC_REQUEST), u32(0), &conn.ctx, &odesc, &attrs, &expiry))
+            end
+        end
+        if first and (rc == SEC_I_CONTINUE_NEEDED or rc == SEC_E_OK)
+            conn.has_ctx = true
+            first = false
+        end
+        // a token for the client (on failure, an alert)
+        if ob.cb0 > u32(0) and ob.p0 != 0
+            let token = c.from_bytes(ob.p0, long(ob.cb0))
+            unsafe
+                FreeContextBuffer(ob.p0)
+            end
+            if rc == SEC_E_OK or rc == SEC_I_CONTINUE_NEEDED
+                try await raw.write(token)
+            else
+                let sent = await raw.write(token)
+            end
+        end
+        let extra = extra_of(ib)
+        if rc == SEC_E_OK
+            if extra > 0
+                conn.pending = inbuf.__raw_slice(inbuf.len - extra, inbuf.len)
+            end
+            break
+        end
+        if rc == SEC_I_CONTINUE_NEEDED
+            if extra > 0
+                inbuf = inbuf.__raw_slice(inbuf.len - extra, inbuf.len)
+            else
+                inbuf = ""
+                need_read = true
+            end
+        else
+            if rc != SEC_E_INCOMPLETE_MESSAGE
+                release(ref conn)
+                return sys.error_for(rc, "TLS handshake failed")
+            end
+            need_read = true
+        end
+    end
+    unsafe
+        rc = code_of(QueryContextAttributesA(&conn.ctx, u32(SECPKG_ATTR_STREAM_SIZES), &conn.sizes))
+    end
+    if rc != SEC_E_OK
+        release(ref conn)
+        return sys.error_for(rc, "TLS: cannot read the stream sizes")
+    end
+    conn.ready = true
+    if config.alpn.len > 0
+        conn.proto = selected_protocol(ref conn)
+    end
+    return conn
+end
+
+// How many bytes of the last input remain unprocessed (the SECBUFFER_EXTRA buffer, if any).
+func extra_of(ib: Bufs) -> long
+    if ib.kind1 == u32(SECBUFFER_EXTRA)
+        return long(ib.cb1)
+    end
+    if ib.kind2 == u32(SECBUFFER_EXTRA)
+        return long(ib.cb2)
+    end
+    if ib.kind3 == u32(SECBUFFER_EXTRA)
+        return long(ib.cb3)
+    end
+    return 0
+end
+
+// The close_notify alert for an open connection, as bytes to send ("" when there is none).
+func shutdown_token(ref conn: Conn) -> text
+    let what = sys.buffer(4)
+    wr32(what.ptr, 0, 1)
+    let ib = Bufs{}
+    ib.cb0 = u32(4)
+    ib.kind0 = u32(SECBUFFER_TOKEN)
+    ib.p0 = what.ptr
+    let idesc = Desc{}
+    idesc.count = u32(1)
+    var rc: long = 0
+    unsafe
+        idesc.bufs = &ib
+        rc = code_of(ApplyControlToken(&conn.ctx, &idesc))
+    end
+    if rc != SEC_E_OK
+        return ""
+    end
+    let ob = Bufs{}
+    ob.kind0 = u32(SECBUFFER_TOKEN)
+    let odesc = Desc{}
+    odesc.count = u32(1)
+    let attrs = sys.Scratch{}
+    let expiry = sys.Scratch{}
+    unsafe
+        odesc.bufs = &ob
+        if conn.server
+            rc = code_of(AcceptSecurityContext(&conn.cred, &conn.ctx, 0, u32(ASC_REQUEST), u32(0), &conn.ctx, &odesc, &attrs, &expiry))
+        else
+            rc = code_of(InitializeSecurityContextA(&conn.cred, &conn.ctx, 0, u32(ISC_REQUEST), u32(0), u32(0), 0, u32(0), &conn.ctx, &odesc, &attrs, &expiry))
+        end
+    end
+    var token = ""
+    if ob.cb0 > u32(0) and ob.p0 != 0
+        token = c.from_bytes(ob.p0, long(ob.cb0))
+        unsafe
+            FreeContextBuffer(ob.p0)
+        end
+    end
+    return token
+end
+
+// ---- buffered reading and writing ----
+
+// Reads a connection in pieces and hands it out by lines or bytes.
+#[shared]
+pub type Reader = record
+    pub conn: Conn
+    pub buf: bufio.InBuf
+    pub reads: long
+end
+
+// Collects writes and sends them in large pieces.
+#[shared]
+pub type Writer = record
+    pub conn: Conn
+    pub buf: bufio.OutBuf
+    pub writes: long
+end
+
+// A reader over this connection (the end of the data is the peer's close_notify; a connection
+// that ends without one makes `fill` fail).
+pub func (conn: Conn) reader() -> Reader
+    return Reader{ conn: conn, buf: bufio.input(), reads: 0 }
+end
+
+// A writer over this connection: `flush()` sends what has been collected.
+pub func (conn: Conn) writer() -> Writer
+    return Writer{ conn: conn, buf: bufio.output(), writes: 0 }
+end
+
+// Waits for more data; the peer's close_notify finishes the buffer.
+pub async func (r: Reader) fill() -> error
+    if r.buf.finished()
+        return
+    end
+    let s = try await r.conn.read(65536)
+    r.reads += 1
+    if s.len == 0
+        r.buf.finish()
+        return
+    end
+    r.buf.feed(s)
+    return
+end
+
+// The next line without its `\n` or `\r\n`, or the error `end of file`.
+pub async func (r: Reader) read_line() -> text or error
+    while not r.buf.has_line()
+        if r.buf.finished()
+            break
+        end
+        try await r.fill()
+    end
+    if not r.buf.has_line()
+        return error(errors.UnexpectedEof, "end of file")
+    end
+    return r.buf.take_line()
+end
+
+// Up to `max` bytes; empty text once the peer has closed the connection (close_notify).
+pub async func (r: Reader) read(max: int) -> text or error
+    if r.buf.unread() == 0
+        try await r.fill()
+    end
+    return r.buf.take(max)
+end
+
+// Everything until the peer closes the connection (close_notify).
+pub async func (r: Reader) read_all() -> text or error
+    while not r.buf.finished()
+        try await r.fill()
+    end
+    return r.buf.take_all()
+end
+
+// True when nothing is left to read (waits for data).
+pub async func (r: Reader) at_end() -> bool or error
+    if r.buf.unread() == 0 and not r.buf.finished()
+        try await r.fill()
+    end
+    return r.buf.unread() == 0
+end
+
+// Sends everything that is buffered.
+pub async func (w: Writer) drain() -> error
+    if w.buf.len() == 0
+        return
+    end
+    let data = w.buf.take()
+    try await w.conn.write(data)
+    w.writes += 1
+    return
+end
+
+// Adds `data` (sent once 64 KiB have gathered, or on `flush`).
+pub async func (w: Writer) write(data: text) -> error
+    w.buf.add(data)
+    if w.buf.len() >= 65536
+        try await w.drain()
+    end
+    return
+end
+
+// Adds `data` and a newline.
+pub async func (w: Writer) write_line(data: text) -> error
+    w.buf.add(data)
+    w.buf.add("\n")
+    if w.buf.len() >= 65536
+        try await w.drain()
+    end
+    return
+end
+
+// Sends whatever is buffered.
+pub async func (w: Writer) flush() -> error
+    try await w.drain()
+    return
+end
+
+// Sends whatever is buffered. The connection stays open: close it with `conn.close()`.
+pub async func (w: Writer) close() -> error
+    try await w.drain()
+    return
 end

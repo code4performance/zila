@@ -1,0 +1,305 @@
+// Helpers of the socket-free HTTP/2 tests: an in-memory wire, a scripted client that writes raw
+// frames and reads the server's frames back as one line each. Appended to the `web` package source
+// (package main), so private functions of the package can be called.
+
+#[shared]
+type Wire = record
+    inbox: Channel<text>
+    out: []text
+    done: bool
+end
+
+func new_wire() -> Wire
+    return Wire { inbox: channel(text), out: [], done: false }
+end
+
+func wire_fill(w: Wire) -> func(long) -> text or error
+    return func(ms)
+        return w.inbox.receive()
+    end
+end
+
+func wire_send(w: Wire) -> func(text) -> error
+    return func(data)
+        w.out.add(data)
+        return
+    end
+end
+
+func wire_close(w: Wire) -> func()
+    return func()
+        w.done = true
+    end
+end
+
+#[shared]
+type Cli = record
+    w: Wire
+    enc: HpackEncoder
+    dec: HpackDecoder
+    buf: text
+end
+
+// The contexts of the connections `connect` started (the last one is the newest), for tests that
+// stop the server.
+var contexts: []Context = []
+
+// Starts a connection of `app` served over a fresh wire; the client side is the returned `Cli`.
+func connect(app: Server) -> Cli
+    let w = new_wire()
+    let cx = context_of(app)
+    contexts.add(cx)
+    spawn h2_serve(cx, true, wire_fill(w), wire_send(w), wire_close(w))
+    return Cli { w: w, enc: hpack_encoder(4096, false), dec: hpack_decoder(4096, 1000000, 1000000), buf: "" }
+end
+
+func put(c: Cli, data: text)
+    c.w.inbox.send(data)
+end
+
+func hello(c: Cli)
+    put(c, h2_preface() + h2_build_settings([]))
+end
+
+func hf(n: text, v: text) -> HpackField
+    return hpack_field(n, v)
+end
+
+func fields_of(method: text, path: text, extra: []HpackField) -> []HpackField
+    var fs: []HpackField = [hf(":method", method), hf(":scheme", "https"), hf(":path", path), hf(":authority", "localhost")]
+    for f in extra
+        fs.add(f)
+    end
+    return fs
+end
+
+// A HEADERS frame (END_HEADERS set) for a request.
+func mkreq(c: Cli, id: long, method: text, path: text, extra: []HpackField, fin: bool) -> text
+    let block = hpack_encode(ref c.enc, fields_of(method, path, extra))
+    return h2_build_headers(id, block, fin, true)
+end
+
+func rget(c: Cli, id: long, path: text) -> text
+    return mkreq(c, id, "GET", path, [], true)
+end
+
+func settle()
+    await sleep(80)
+end
+
+func show_frame(c: Cli, f: H2Frame) -> text
+    let k = f.kind
+    if k == H2_DATA
+        var s = "DATA {f.stream} {f.data.len}"
+        if f.data.len > 0 and f.data.len <= 40
+            s = s + " '{f.data}'"
+        end
+        if f.end_stream
+            s = s + " end"
+        end
+        return s
+    else if k == H2_HEADERS
+        var s = "HEADERS {f.stream}"
+        match hpack_decode(ref c.dec, f.data)
+            ok(b) ->
+                for fl in b.fields
+                    s = s + " {fl.name}={fl.value}"
+                end
+            err(e) -> s = s + " DECODE-ERROR {e.message}"
+        end
+        if f.end_stream
+            s = s + " end"
+        end
+        return s
+    else if k == H2_RST_STREAM
+        return "RST {f.stream} {h2_code_name(f.code)}"
+    else if k == H2_SETTINGS
+        if f.ack
+            return "SETTINGS-ACK"
+        end
+        var s = "SETTINGS"
+        for it in f.settings
+            s = s + " {it.id}={it.value}"
+        end
+        return s
+    else if k == H2_WINDOW_UPDATE
+        return "WINDOW_UPDATE {f.stream} {f.increment}"
+    else if k == H2_GOAWAY
+        return "GOAWAY {h2_code_name(f.code)} last={f.last_stream}"
+    else if k == H2_PING
+        if f.ack
+            return "PING-ACK"
+        end
+        return "PING"
+    end
+    return "FRAME {k}"
+end
+
+// The frames the server wrote since the last call, one line each.
+func collect(c: Cli) -> []text
+    c.buf = c.buf + text.join(c.w.out, "")
+    c.w.out = []
+    var lines: []text = []
+    var pos = 0
+    var go_on = true
+    while go_on
+        match h2_parse_frame(c.buf, pos, 16777215)
+            ok(p) ->
+                if p.ready
+                    pos += p.used
+                    lines.add(show_frame(c, p.frame))
+                else
+                    go_on = false
+                end
+            err(e) ->
+                lines.add("PARSE-ERROR {e.message}")
+                go_on = false
+        end
+    end
+    c.buf = c.buf.__raw_slice(pos, c.buf.len)
+    return lines
+end
+
+func show(label: text, c: Cli)
+    settle()
+    for l in collect(c)
+        print("{label}: {l}")
+    end
+end
+
+// The raw frames the server wrote since the last call.
+func collect_frames(c: Cli) -> []H2Frame
+    c.buf = c.buf + text.join(c.w.out, "")
+    c.w.out = []
+    var frames: []H2Frame = []
+    var pos = 0
+    var go_on = true
+    while go_on
+        match h2_parse_frame(c.buf, pos, 16777215)
+            ok(p) ->
+                if p.ready
+                    pos += p.used
+                    frames.add(p.frame)
+                    if p.frame.kind == H2_HEADERS
+                        // keep the client's HPACK table in step
+                        match hpack_decode(ref c.dec, p.frame.data)
+                            ok(b) -> pos += 0
+                            err(e) -> pos += 0
+                        end
+                    end
+                else
+                    go_on = false
+                end
+            err(e) -> go_on = false
+        end
+    end
+    c.buf = c.buf.__raw_slice(pos, c.buf.len)
+    return frames
+end
+
+var hits = 0
+var logs: []text = []
+
+func echo_server() -> Server
+    var app = server(0)
+    app.log_to(func(line) logs.add(line) end)
+    app.get("/users/:id", func(req)
+        return text(200, "{req.param("id") ?? "?"} {req.query_param("x") ?? "-"}")
+    end)
+    app.get("/version", func(req)
+        return text(200, "{req.version} {req.secure} {req.header("host") ?? "-"}")
+    end)
+    app.get("/cookie", func(req)
+        return text(200, "{req.cookie("a") ?? "-"} {req.cookie("b") ?? "-"}")
+    end)
+    app.get("/cookies", func(req)
+        var res = text(200, "ok")
+        match cookie("one", "1")
+            ok(ck) -> res = res.with_cookie(ck)
+            err(e) -> res = text(500, e.message)
+        end
+        match cookie("two", "2")
+            ok(ck) -> res = res.with_cookie(ck)
+            err(e) -> res = text(500, e.message)
+        end
+        return res
+    end)
+    app.get("/slow/:ms", func(req)
+        let ms = text.parse_long(req.param("ms") ?? "0") ?? 0
+        await sleep(ms)
+        return text(200, "slow {ms}")
+    end)
+    app.post("/count", func(req)
+        hits += 1
+        return text(200, "got {req.body.len}")
+    end)
+    app.get("/conn", func(req)
+        return text(200, "x").with_header("Connection", "close").with_header("Keep-Alive", "timeout=5").with_header("X-Mixed-Case", "yes")
+    end)
+    return app
+end
+
+// A connection to `app` after the handshake, the server's first frames read and dropped.
+func fresh(app: Server) -> Cli
+    let c = connect(app)
+    hello(c)
+    settle()
+    let first = collect(c)
+    return c
+end
+
+// Lines the server wrote that a helper read while looking for window updates.
+var kept: []text = []
+
+// The total of the WINDOW_UPDATE increments for stream `id` the server wrote since the last call;
+// everything else it wrote is kept for `show_kept`.
+func scan(c: Cli, id: long) -> long
+    var total: long = 0
+    let prefix = "WINDOW_UPDATE {id} "
+    for l in collect(c)
+        if text.starts_with(l, prefix)
+            total += text.parse_long(l.slice(prefix.len, l.len)) ?? 0
+        else
+            kept.add(l)
+        end
+    end
+    return total
+end
+
+func show_kept(label: text)
+    for l in kept
+        print("{label}: {l}")
+    end
+    kept = []
+end
+
+// Sends `total` bytes of body on stream `id` in DATA frames of 16384, obeying the stream window
+// (`window` is what the server allows at the start) and waiting for updates when it runs out.
+// Returns how many window updates were needed.
+func send_body(c: Cli, id: long, total: int, window0: long) -> int
+    var sent = 0
+    var window = window0
+    var updates = 0
+    while sent < total
+        var n = 16384
+        if total - sent < n
+            n = total - sent
+        end
+        if window < long(n)
+            settle()
+            let got = scan(c, id)
+            if got > 0
+                updates += 1
+            end
+            window += got
+            if window < long(n)
+                print("stuck after {sent} bytes")
+                return updates
+            end
+        end
+        put(c, h2_build_data(id, text.repeat("u", n), sent + n == total))
+        sent += n
+        window -= long(n)
+    end
+    return updates
+end

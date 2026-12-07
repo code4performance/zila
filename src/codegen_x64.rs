@@ -79,18 +79,34 @@ pub use output::*;
 use runtime::*;
 use threads::*;
 
-/// The Linux layer of a library: `std/<name>.linux.zila`, used instead of `std/<name>.zila` when the
-/// target is Linux. Libraries that touch the operating system have one.
+/// The files of an embedded package: (path from the repository root, source), in file-name order.
+/// A package of several files is merged into one module like a package of a project.
+type StdFiles = &'static [(&'static str, &'static str)];
+
+macro_rules! sf {
+    ($p:literal) => {
+        ($p, include_str!(concat!("../", $p)))
+    };
+}
+
+/// The files of the Linux layer of a library (`std/<name>.linux.zila`, or the files of
+/// `packages/<name>/linux/`), used instead of the common files when the target is Linux. Libraries
+/// that touch the operating system have one.
+fn std_linux_table(name: &str) -> Option<StdFiles> {
+    Some(match name {
+        "sys" => &[sf!("std/sys.linux.zila")],
+        "task" => &[sf!("std/task.linux.zila")],
+        "fs" => &[sf!("std/fs.linux.zila")],
+        "net" => &[sf!("std/net.linux.zila")],
+        "tls" => &[sf!("packages/tls/linux/tls.zila")],
+        "ui" => &[sf!("packages/ui/linux/ui.zila")],
+        _ => return None,
+    })
+}
+
+/// The Linux layer of a library as one source (the merge of its files).
 pub fn std_linux_source(name: &str) -> Option<&'static str> {
-    match name {
-        "sys" => Some(include_str!("../std/sys.linux.zila")),
-        "task" => Some(include_str!("../std/task.linux.zila")),
-        "fs" => Some(include_str!("../std/fs.linux.zila")),
-        "net" => Some(include_str!("../std/net.linux.zila")),
-        "tls" => Some(include_str!("../packages/tls/linux/tls.zila")),
-        "ui" => Some(include_str!("../packages/ui/linux/ui.zila")),
-        _ => None,
-    }
+    merged_std(name, true)
 }
 
 /// Libraries that are written on the Windows API and need a Linux layer to be used on Linux.
@@ -120,40 +136,126 @@ pub fn is_core_std(name: &str) -> bool {
     CORE_STD.contains(&name)
 }
 
-pub fn std_source(name: &str) -> Option<&'static str> {
-    match name {
-        "ui" => Some(include_str!("../packages/ui/ui.zila")),
-        "task" => Some(include_str!("../std/task.zila")),
-        "future" => Some(include_str!("../std/future.zila")),
-        "thread" => Some(include_str!("../std/thread.zila")),
-        "sync" => Some(include_str!("../std/sync.zila")),
-        "fs" => Some(include_str!("../std/fs.zila")),
-        "net" => Some(include_str!("../std/net.zila")),
-        "sys" => Some(include_str!("../std/sys.zila")),
-        "ws" => Some(include_str!("../std/ws.zila")),
-        "tls" => Some(include_str!("../packages/tls/tls.zila")),
-        "float" => Some(include_str!("../std/float.zila")),
-        "math" => Some(include_str!("../std/math.zila")),
-        "text" => Some(include_str!("../std/text.zila")),
-        "errors" => Some(include_str!("../std/errors.zila")),
-        "list" => Some(include_str!("../std/list.zila")),
-        "format" => Some(include_str!("../std/format.zila")),
-        "set" => Some(include_str!("../std/set.zila")),
-        "sorted" => Some(include_str!("../std/sorted.zila")),
-        "bufio" => Some(include_str!("../std/bufio.zila")),
-        "derive" => Some(include_str!("../std/derive.zila")),
-        "reflect" => Some(include_str!("../std/reflect.zila")),
-        "json" => Some(include_str!("../packages/json/json.zila")),
-        "web" => Some(include_str!("../packages/web/web.zila")),
-        "crypto" => Some(include_str!("../packages/crypto/crypto.zila")),
-        "db" => Some(include_str!("../packages/db/db.zila")),
-        "postgres" => Some(include_str!("../packages/postgres/postgres.zila")),
-        "sqlserver" => Some(include_str!("../packages/sqlserver/sqlserver.zila")),
-        "ai" => Some(include_str!("../packages/ai/ai.zila")),
-        "mcp" => Some(include_str!("../packages/mcp/mcp.zila")),
-        "rag" => Some(include_str!("../packages/rag/rag.zila")),
-        _ => None,
+fn std_table(name: &str) -> Option<StdFiles> {
+    Some(match name {
+        "ui" => &[sf!("packages/ui/ui.zila")],
+        "task" => &[sf!("std/task.zila")],
+        "future" => &[sf!("std/future.zila")],
+        "thread" => &[sf!("std/thread.zila")],
+        "sync" => &[sf!("std/sync.zila")],
+        "fs" => &[sf!("std/fs.zila")],
+        "net" => &[sf!("std/net.zila")],
+        "sys" => &[sf!("std/sys.zila")],
+        "ws" => &[sf!("std/ws.zila")],
+        "tls" => &[sf!("packages/tls/tls.zila")],
+        "float" => &[sf!("std/float.zila")],
+        "math" => &[sf!("std/math.zila")],
+        "text" => &[sf!("std/text.zila")],
+        "errors" => &[sf!("std/errors.zila")],
+        "list" => &[sf!("std/list.zila")],
+        "format" => &[sf!("std/format.zila")],
+        "set" => &[sf!("std/set.zila")],
+        "sorted" => &[sf!("std/sorted.zila")],
+        "bufio" => &[sf!("std/bufio.zila")],
+        "derive" => &[sf!("std/derive.zila")],
+        "reflect" => &[sf!("std/reflect.zila")],
+        "json" => &[sf!("packages/json/json.zila")],
+        "web" => &[sf!("packages/web/h2client.zila"), sf!("packages/web/h2conn.zila"), sf!("packages/web/hpack.zila"), sf!("packages/web/http2.zila"), sf!("packages/web/web.zila")],
+        "crypto" => &[sf!("packages/crypto/crypto.zila")],
+        "db" => &[sf!("packages/db/db.zila")],
+        "postgres" => &[sf!("packages/postgres/postgres.zila")],
+        "sqlserver" => &[sf!("packages/sqlserver/sqlserver.zila")],
+        "ai" => &[sf!("packages/ai/ai.zila")],
+        "mcp" => &[sf!("packages/mcp/mcp.zila")],
+        "rag" => &[sf!("packages/rag/rag.zila")],
+        _ => return None,
+    })
+}
+
+/// The (path, source) files of an embedded package (`linux` for its Linux layer), in merge order.
+/// Used by the table completeness test.
+pub fn std_package_files(name: &str, linux: bool) -> Option<Vec<(&'static str, &'static str)>> {
+    std_files_of(name, linux).map(|f| f.to_vec())
+}
+
+type ExtraTable = std::sync::Mutex<std::collections::HashMap<(String, bool), StdFiles>>;
+static STD_EXTRA: std::sync::OnceLock<ExtraTable> = std::sync::OnceLock::new();
+type Merged = std::sync::Mutex<std::collections::HashMap<(String, bool), Option<&'static str>>>;
+static STD_MERGED: std::sync::OnceLock<Merged> = std::sync::OnceLock::new();
+
+/// Adds an embedded package at run time, for the compiler's own tests of packages of several
+/// files (the table of the real packages is fixed at build time). The files are leaked.
+#[doc(hidden)]
+pub fn register_std_package_for_tests(name: &str, linux: bool, files: Vec<(String, String)>) {
+    let leaked: Vec<(&'static str, &'static str)> =
+        files.into_iter().map(|(p, t)| (&*Box::leak(p.into_boxed_str()), &*Box::leak(t.into_boxed_str()))).collect();
+    let leaked: StdFiles = Box::leak(leaked.into_boxed_slice());
+    STD_EXTRA.get_or_init(Default::default).lock().unwrap().insert((name.to_string(), linux), leaked);
+    STD_MERGED.get_or_init(Default::default).lock().unwrap().remove(&(name.to_string(), linux));
+}
+
+fn std_files_of(name: &str, linux: bool) -> Option<StdFiles> {
+    let table = if linux { std_linux_table(name) } else { std_table(name) };
+    table.or_else(|| STD_EXTRA.get()?.lock().unwrap().get(&(name.to_string(), linux)).copied())
+}
+
+fn std_triples(files: StdFiles) -> Vec<(String, String, String)> {
+    files.iter().map(|(p, t)| (p.to_string(), p.to_string(), t.to_string())).collect()
+}
+
+/// The merge of the files of an embedded package, checked for a wrong `package` line and for a
+/// name declared twice (the same rules as a package of a project). A package of one file is its
+/// own text.
+pub fn std_package_check(name: &str, linux: bool) -> Result<String, String> {
+    let files = std_files_of(name, linux).ok_or_else(|| format!("'{}' is not an embedded package", name))?;
+    if let [(_, only)] = files {
+        return Ok(only.to_string());
     }
+    let (text, parts) = crate::package::merge_files(name, &std_triples(files))?;
+    crate::package::check_duplicates(&parts, name)?;
+    Ok(text)
+}
+
+fn merged_std(name: &str, linux: bool) -> Option<&'static str> {
+    let files = std_files_of(name, linux)?;
+    if let [(_, only)] = files {
+        return Some(only);
+    }
+    let cache = STD_MERGED.get_or_init(Default::default);
+    let key = (name.to_string(), linux);
+    if let Some(v) = cache.lock().unwrap().get(&key) {
+        return *v;
+    }
+    let text = std_package_check(name, linux).unwrap_or_else(|e| panic!("embedded package '{}': {}", name, e));
+    let leaked: &'static str = Box::leak(text.into_boxed_str());
+    cache.lock().unwrap().insert(key, Some(leaked));
+    Some(leaked)
+}
+
+/// Where the files of an embedded package start in its merged text (`std_source`, or the Linux
+/// layer): for each file its path from the repository root, the line of the merged text its first
+/// line is, and its number of lines. Same shape as `package::module_files`.
+pub fn std_files(name: &str, linux: bool) -> Option<Vec<(String, u32, u32)>> {
+    let files = std_files_of(name, linux)?;
+    if let [(p, only)] = files {
+        return Some(vec![(p.to_string(), 1, only.lines().count() as u32)]);
+    }
+    Some(crate::package::merged_layout(&std_triples(files)))
+}
+
+/// The files and lines of an embedded package a line of its merged text comes from: the file
+/// (path from the repository root, and its text) and the line in that file.
+pub fn std_file_line(name: &str, linux: bool, line: u32) -> Option<(&'static str, &'static str, u32)> {
+    let files = std_files_of(name, linux)?;
+    let layout = std_files(name, linux)?;
+    let i = layout.iter().position(|(_, start, n)| line >= *start && line < start + n)?;
+    Some((files[i].0, files[i].1, line - layout[i].1 + 1))
+}
+
+/// Standard library modules written in Zila Lang and embedded in the compiler: the merged source
+/// of the package `name`.
+pub fn std_source(name: &str) -> Option<&'static str> {
+    merged_std(name, false)
 }
 
 const IMMORTAL: &str = "4611686018427387904";

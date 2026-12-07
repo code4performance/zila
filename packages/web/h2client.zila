@@ -1,0 +1,448 @@
+// =====================================================================
+// The minimal HTTP/2 client, part of the `web` package (add-web-http2, design D9).
+//
+// One request on one connection: preface, SETTINGS, the request on stream 1, the response (HEADERS,
+// DATA with window updates, trailers ignored) and GOAWAY. It reuses the frame codec (http2.zila)
+// and HPACK (hpack.zila). Like the server's connection (h2conn.zila) it is written over two
+// functions, `fill` and `send`, so tests run it against `h2_serve` over memory.
+//
+// Out of scope: several requests per connection, server push (refused through SETTINGS), priorities.
+// =====================================================================
+
+package web
+
+use errors
+use text
+
+// The state of one client exchange.
+#[shared]
+type H2C = record
+    fill: func(long) -> text or error
+    send: func(text) -> error
+    buf: text
+    pos: int
+    dec: HpackDecoder
+    // The server's settings, and what we may still send on the connection and on stream 1.
+    peer: H2Settings
+    send_window: long
+    stream_window: long
+    // Credit not yet returned to the server.
+    credit_conn: long
+    credit_stream: long
+    max_response: int
+    // A header block in progress.
+    in_block: bool
+    block_end: bool
+    block_parts: []text
+    block_len: int
+    // The response: the head has arrived, its fields, the body pieces.
+    have_head: bool
+    status: int
+    headers: Map<text, text>
+    cookies: []text
+    pieces: []text
+    total: long
+    done: bool
+    head_request: bool
+end
+
+func h2c_error(code: long, detail: text) -> error
+    return error(errors.Other, "HTTP/2: {h2_code_name(code)}: {detail}")
+end
+
+// Reads more bytes into the buffer.
+func h2c_more(c: H2C) -> error
+    var more = ""
+    match c.fill(0)
+        ok(d) -> more = d
+        err(e) -> return e
+    end
+    if more.len == 0
+        return error(errors.Closed, "the server closed the connection before the response was complete")
+    end
+    c.buf = c.buf.__raw_slice(c.pos, c.buf.len) + more
+    c.pos = 0
+    return
+end
+
+// Returns window credit once half a window is owed.
+func h2c_credit(c: H2C, n: long, stream_open: bool) -> error
+    c.credit_conn += n
+    if c.credit_conn * 2 >= H2_CONN_WINDOW
+        try c.send(h2_build_window_update(0, c.credit_conn))
+        c.credit_conn = 0
+    end
+    if stream_open
+        c.credit_stream += n
+        if c.credit_stream * 2 >= H2_STREAM_WINDOW
+            try c.send(h2_build_window_update(1, c.credit_stream))
+            c.credit_stream = 0
+        end
+    end
+    return
+end
+
+func h2c_finish(c: H2C) -> error
+    c.done = true
+    if c.head_request or c.status == 204 or c.status == 304
+        return
+    end
+    let want = c.headers.get("content-length", "")
+    if want.len > 0
+        let n = try text.parse_long(text.trim(want))
+        if n != c.total
+            return error(errors.InvalidInput, "the response body has {c.total} bytes and its content-length says {n}")
+        end
+    end
+    return
+end
+
+// A whole header block of the response has arrived.
+func h2c_block_done(c: H2C) -> error
+    let block = text.join(c.block_parts, "")
+    c.block_parts = []
+    c.in_block = false
+    let decoded = try hpack_decode(ref c.dec, block)
+    if decoded.too_large
+        return error(errors.InvalidInput, "the response headers are too large")
+    end
+    if not c.have_head
+        var status = 0
+        var headers: Map<text, text> = {}
+        var cookies: []text = []
+        for f in decoded.fields
+            if f.name.len > 0 and int(f.name.byte(0)) == 58
+                if f.name == ":status"
+                    status = try text.parse_int(f.value)
+                end
+                continue
+            end
+            if f.name == "set-cookie"
+                cookies.add(f.value)
+            end
+            if headers.has(f.name)
+                headers[f.name] = headers[f.name] + ", " + f.value
+            else
+                headers[f.name] = f.value
+            end
+        end
+        if status == 0
+            return error(errors.InvalidInput, "the response has no :status")
+        end
+        if status >= 200
+            c.have_head = true
+            c.status = status
+            c.headers = headers
+            c.cookies = cookies
+        else if c.block_end
+            return h2c_error(1, "an interim response ended the stream")
+        end
+    end
+    // a block after the head is the trailers: decoded (the table stays in step) and ignored
+    if c.block_end
+        if not c.have_head
+            return h2c_error(1, "the stream ended without a response")
+        end
+        try h2c_finish(c)
+    end
+    return
+end
+
+func h2c_on_data(c: H2C, f: H2Frame) -> error
+    if f.stream != 1
+        if f.stream == 0 or f.stream % 2 == 0
+            return h2c_error(1, "DATA on stream {f.stream}")
+        end
+        // a stream we never opened
+        try c.send(h2_build_rst_stream(f.stream, 1))
+        return
+    end
+    if not c.have_head
+        return h2c_error(1, "DATA before the response headers")
+    end
+    c.total += long(f.data.len)
+    if c.total > long(c.max_response)
+        return error(errors.Overflow, "the response is larger than max_response")
+    end
+    if f.data.len > 0
+        c.pieces.add(f.data)
+    end
+    try h2c_credit(c, f.length, not f.end_stream)
+    if f.end_stream
+        try h2c_finish(c)
+    end
+    return
+end
+
+func h2c_on_settings(c: H2C, f: H2Frame) -> error
+    if f.ack
+        return
+    end
+    for it in f.settings
+        if it.id == H2_SETTING_INITIAL_WINDOW_SIZE
+            c.stream_window += it.value - c.peer.initial_window_size
+            if c.stream_window > H2_MAX_WINDOW
+                return h2c_error(3, "the new initial window overflows stream 1")
+            end
+        end
+        let one: []H2Setting = [it]
+        h2_settings_apply(ref c.peer, one)
+    end
+    try c.send(h2_build_settings_ack())
+    return
+end
+
+func h2c_handle(c: H2C, f: H2Frame) -> error
+    if c.in_block
+        if f.kind != H2_CONTINUATION or f.stream != 1
+            return h2c_error(1, "a header block is not finished by CONTINUATION frames")
+        end
+        c.block_len += f.data.len
+        if c.block_len > 1048576
+            return error(errors.InvalidInput, "the response headers are too large")
+        end
+        c.block_parts.add(f.data)
+        if f.end_headers
+            return h2c_block_done(c)
+        end
+        return
+    end
+    let k = f.kind
+    if k == H2_DATA
+        return h2c_on_data(c, f)
+    else if k == H2_HEADERS
+        if f.stream != 1
+            return h2c_error(1, "HEADERS on stream {f.stream}")
+        end
+        c.in_block = true
+        c.block_end = f.end_stream
+        c.block_parts = [f.data]
+        c.block_len = f.data.len
+        if f.end_headers
+            return h2c_block_done(c)
+        end
+    else if k == H2_SETTINGS
+        return h2c_on_settings(c, f)
+    else if k == H2_PING
+        if not f.ack
+            try c.send(h2_build_ping(f.data, true))
+        end
+    else if k == H2_WINDOW_UPDATE
+        if f.stream == 0
+            if c.send_window + f.increment > H2_MAX_WINDOW
+                return h2c_error(3, "the connection window is above 2^31-1")
+            end
+            c.send_window += f.increment
+        else if f.stream == 1
+            if c.stream_window + f.increment > H2_MAX_WINDOW
+                return h2c_error(3, "the stream window is above 2^31-1")
+            end
+            c.stream_window += f.increment
+        end
+    else if k == H2_RST_STREAM
+        if f.stream == 1
+            return h2c_error(f.code, "the server reset the stream")
+        end
+    else if k == H2_GOAWAY
+        // a GOAWAY that does not include our stream, or an error code, ends the exchange
+        if f.last_stream < 1 and not c.done
+            return h2c_error(f.code, "the server refused the request")
+        end
+        if f.code != 0 and not c.done
+            return h2c_error(f.code, "the server closed the connection")
+        end
+    else if k == H2_PUSH_PROMISE
+        return h2c_error(1, "PUSH_PROMISE although push is disabled")
+    end
+    // PRIORITY and unknown frame types are ignored
+    return
+end
+
+// Handles the frames that have arrived, reading once when there are none.
+func h2c_pump(c: H2C) -> error
+    var did = false
+    while not c.done
+        let p = try h2_parse_frame(c.buf, c.pos, H2_OUR_FRAME)
+        if not p.ready
+            break
+        end
+        c.pos += p.used
+        did = true
+        try h2c_handle(c, p.frame)
+    end
+    if did or c.done
+        return
+    end
+    try h2c_more(c)
+    return
+end
+
+// The request as header fields (RFC 9113 section 8.3.1): pseudo-headers first, names in lower case,
+// no connection-specific fields.
+func h2c_fields(method: Method, u: Url, headers: Map<text, text>, body: text) -> []HpackField or error
+    var authority = u.host
+    if not ((u.port == 443 and u.secure) or (u.port == 80 and not u.secure))
+        authority = "{u.host}:{u.port}"
+    end
+    var have: Map<text, bool> = {}
+    for k, v in headers
+        have[text.lower(k)] = true
+    end
+    if have.has("host")
+        for k, v in headers
+            if text.lower(k) == "host"
+                authority = v
+            end
+        end
+    end
+    var scheme = "http"
+    if u.secure
+        scheme = "https"
+    end
+    var fields: []HpackField = [
+        hpack_field(":method", method.name()),
+        hpack_field(":scheme", scheme),
+        hpack_field(":path", u.target),
+        hpack_field(":authority", authority)
+    ]
+    if not have.has("user-agent")
+        fields.add(hpack_field("user-agent", "zila-web"))
+    end
+    if not have.has("accept")
+        fields.add(hpack_field("accept", "*/*"))
+    end
+    for k, v in headers
+        let lk = text.lower(k)
+        if lk == "host" or lk == "content-length" or lk == "te" or h2_conn_specific(lk)
+            continue
+        end
+        if not is_token(lk)
+            return error(errors.InvalidInput, "the header name '{k}' is not valid")
+        end
+        if h2_has_ctl(v)
+            return error(errors.InvalidInput, "the header '{k}' has a line break or NUL in its value")
+        end
+        fields.add(hpack_field(lk, v))
+    end
+    if body.len > 0 or method == Post or method == Put or method == Patch
+        fields.add(hpack_field("content-length", "{body.len}"))
+    end
+    return fields
+end
+
+// One request over an HTTP/2 connection (the client side of `h2_serve`): returns the response, or
+// an error when the connection fails, the server refuses the request or breaks the protocol, or the
+// response is larger than `opts.max_response`. The connection is not closed here.
+func h2_client_exchange(fill: func(long) -> text or error, send: func(text) -> error, opts: ClientOptions, method: Method, u: Url, headers: Map<text, text>, body: text) -> ClientResponse or error
+    let fields = try h2c_fields(method, u, headers, body)
+    let c = H2C {
+        fill: fill,
+        send: send,
+        buf: "",
+        pos: 0,
+        dec: hpack_decoder(H2_TABLE_SIZE, 262144, 524288),
+        peer: h2_settings_default(),
+        send_window: 65535,
+        stream_window: 65535,
+        credit_conn: 0,
+        credit_stream: 0,
+        max_response: opts.max_response,
+        in_block: false,
+        block_end: false,
+        block_parts: [],
+        block_len: 0,
+        have_head: false,
+        status: 0,
+        headers: {},
+        cookies: [],
+        pieces: [],
+        total: 0,
+        done: false,
+        head_request: method == Head
+    }
+    let mine: []H2Setting = [
+        H2Setting { id: H2_SETTING_ENABLE_PUSH, value: 0 },
+        H2Setting { id: H2_SETTING_INITIAL_WINDOW_SIZE, value: H2_STREAM_WINDOW }
+    ]
+    // no dynamic table: the server's SETTINGS_HEADER_TABLE_SIZE is not known yet
+    var enc = hpack_encoder(0, true)
+    let block = hpack_encode(ref enc, fields)
+    let no_body = body.len == 0
+    try c.send(h2_preface() + h2_build_settings(mine) + h2_build_window_update(0, H2_CONN_WINDOW - 65535) + h2_build_header_block(1, block, no_body, 16384))
+    var at = 0
+    while at < body.len
+        var room = c.send_window
+        if c.stream_window < room
+            room = c.stream_window
+        end
+        if c.peer.max_frame_size < room
+            room = c.peer.max_frame_size
+        end
+        if room <= 0
+            try h2c_pump(c)
+            if c.done
+                break
+            end
+            continue
+        end
+        var n = body.len - at
+        if long(n) > room
+            n = int(room)
+        end
+        c.send_window -= long(n)
+        c.stream_window -= long(n)
+        try c.send(h2_build_data(1, body.__raw_slice(at, at + n), at + n >= body.len))
+        at += n
+    end
+    while not c.done
+        try h2c_pump(c)
+    end
+    // the exchange is over: say goodbye (the connection is closed by the caller)
+    match c.send(h2_build_goaway(0, 0, ""))
+        ok -> c.done = true
+        err(e) -> c.done = true
+    end
+    var out = ""
+    if not c.head_request
+        out = text.join(c.pieces, "")
+    end
+    return ClientResponse { status: c.status, headers: c.headers, cookies: c.cookies, body: out }
+end
+
+// ---------------------------------------------------------------------------
+// Over a real connection
+// ---------------------------------------------------------------------------
+
+// The caller's guard (`request_once`) limits the whole exchange, so reads and writes here have no
+// timeout of their own.
+func h2c_conn_fill(src: Source) -> func(long) -> text or error
+    return func(ms)
+        var part = ""
+        if src.secure.len > 0
+            match await src.secure[0].read(65536)
+                ok(p) -> part = p
+                err(e) -> return e
+            end
+        else
+            match await src.conn.read(65536)
+                ok(p) -> part = p
+                err(e) -> return e
+            end
+        end
+        return part
+    end
+end
+
+func h2c_conn_send(src: Source) -> func(text) -> error
+    return func(data)
+        if not sent_ok(src, data)
+            return error(errors.Closed, "the connection is closed")
+        end
+        return
+    end
+end
+
+// A request over `src`, whose TLS connection selected `h2`.
+func h2_client_conn(src: Source, opts: ClientOptions, method: Method, u: Url, headers: Map<text, text>, body: text) -> ClientResponse or error
+    return try h2_client_exchange(h2c_conn_fill(src), h2c_conn_send(src), opts, method, u, headers, body)
+end

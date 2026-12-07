@@ -1,0 +1,62 @@
+// Streamed uploads on `use web`: a route that does not buffer the request body.
+//
+//   zila examples/web_upload_stream.zila -o web_upload_stream.exe
+//
+// A route registered with `post_stream` runs its handler as soon as the head has arrived and reads
+// the body through `req.body_reader()` in pieces, so the body can be larger than `max_body` and
+// memory use does not depend on its size (`max_stream_body` is its limit). `web.save_form` reads
+// a `multipart/form-data` upload that way and writes each file to a directory as it arrives,
+// under a random name: the client's name is only reported (`filename`, cleaned). When anything
+// fails, the files already written are deleted. This program saves into the current directory and
+// removes the file at the end.
+
+package main
+
+use web
+use text
+use fs
+
+func main() -> error
+    var app = web.server(port: 0)
+    app.post_stream("/count", func(req)
+        var n = 0
+        let body = req.body_reader()
+        while true
+            let piece = try body.read(65536)
+            if piece.len == 0
+                break
+            end
+            n += piece.len
+        end
+        return web.text(200, "{n} bytes counted, never kept")
+    end)
+    app.post_stream("/upload", func(req)
+        var limits = web.save_options()
+        limits.max_file = 10000000
+        let form = try web.save_form(req, ".", limits)
+        let doc = form.file("doc") ?? web.FormFile { name: "", filename: "", raw_filename: "", content_type: "", data: "", path: "", size: 0 }
+        if doc.path.len > 0
+            try await fs.remove(doc.path)
+        end
+        return web.text(200, "{form.value("title") ?? "untitled"}: {doc.filename}, {doc.size} bytes saved")
+    end)
+    let running = try app.start()
+    let base = "http://127.0.0.1:{running.port}"
+
+    let counted = try web.post(base + "/count", text.repeat("x", 3000000))
+    print("{counted.status} {counted.body}")
+
+    let body = try web.multipart([
+            web.field("title", "Big one"),
+            web.upload("doc", "../../big.bin", text.repeat("0123456789", 100000), "application/octet-stream")
+        ])
+    var headers: Map<text, text> = {}
+    headers["Content-Type"] = body.content_type
+    let saved = try web.request(web.Post, base + "/upload", headers, body.body)
+    print("{saved.status} {saved.body}")
+
+    let wrong = try web.post(base + "/upload", "not a form")
+    print("not multipart: {wrong.status}")
+    running.stop()
+    return
+end

@@ -180,7 +180,7 @@
 
     <section id="buffered">
       <h2>Reading by lines and buffered writing</h2>
-      <p><code>fs.read</code> and <code>fs.write</code> take a whole file. To work line by line, or to write many small pieces, open a reader or a writer: they move data in pieces of 64 KiB, so reading 100,000 lines costs about one system call per 64 KiB, not one per line.</p>
+      <p><code>fs.read</code> and <code>fs.write</code> take a whole file; <code>fs.size(path)</code> gives the size of a file in bytes and <code>fs.remove(path)</code> deletes one (both fail with <code>NotFound</code> when it is not there). To work line by line, or to write many small pieces, open a reader or a writer: they move data in pieces of 64 KiB, so reading 100,000 lines costs about one system call per 64 KiB, not one per line.</p>
       <pre><code><span class="kw">use</span> fs
 
 <span class="kw">let</span> w = <span class="kw">try</span> <span class="kw">await</span> fs.create(<span class="str">"log.txt"</span>)        <span class="cm">// or fs.append(path)</span>

@@ -1,0 +1,34 @@
+// An HTTPS server on `use web`: `app.tls` reads a PEM certificate chain and private key.
+//
+//   zila examples/web_https.zila -o web_https.exe
+//   set TLS_CERT=tests\data\tls\server.pem
+//   set TLS_KEY=tests\data\tls\server.key
+//   web_https.exe                       (then: curl --cacert tests/data/tls/ca.pem https://localhost:8443/)
+//
+// The paths come from the environment variables `TLS_CERT` and `TLS_KEY` (a Zila Lang program has
+// no command-line arguments yet). `app.tls` returns an error when a file is missing, the key does
+// not match the certificate or the certificate has expired, so a bad setup stops the program at
+// startup. The handshake of every connection runs in its own task under `read_timeout`; a client
+// that sends plain HTTP to the port is disconnected. `req.secure` is true for every request here.
+// The files under tests/data/tls are public test keys: never use them for anything real.
+
+package main
+
+use web
+use sys
+use errors
+
+func main() -> error
+    let cert = sys.env("TLS_CERT") ?? ""
+    let key = sys.env("TLS_KEY") ?? ""
+    if cert.len == 0 or key.len == 0
+        return error(errors.InvalidInput, "set TLS_CERT and TLS_KEY to the PEM certificate chain and private key")
+    end
+    var app = web.server(port: 8443)
+    try app.tls(cert, key)
+    app.get("/", func(req)
+        return web.text(200, "hello, secure: {req.secure}")
+    end)
+    print("listening on https://localhost:8443/")
+    return app.run()
+end

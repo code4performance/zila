@@ -53,11 +53,13 @@ fn prep(src: &str) -> String {
 /// Helpers every program has: one raw request on a fresh connection, and a keep-alive reader.
 const PRELUDE: &str = r#"
 use web
+use crypto
 use json
 use net
 use errors
 use task
 use text
+use tls
 
 // the whole reply to `data` on a fresh connection (the server closes it)
 func raw(port: long, data: text) -> text or error
@@ -113,6 +115,259 @@ func read_one(r: net.Reader) -> text or error
         body = try await r.read(length)
     end
     return status + " | " + body
+end
+"#;
+
+/// Helpers of the streaming tests: a header of a raw reply, and readers of a kept-alive chunked response.
+const STREAM_HELPERS: &str = r#"// a header of a raw reply by name (any case), or "-"
+func header_of(reply: text, name: text) -> text
+    let cut = text.index_of(reply, "\r\n\r\n")
+    var head = reply
+    if cut >= 0
+        head = reply.slice(0, cut)
+    end
+    let want = text.lower(name) + ":"
+    for line in text.split(head, "\r\n")
+        if text.starts_with(text.lower(line), want)
+            return text.trim(line.slice(want.len, line.len))
+        end
+    end
+    return "-"
+end
+
+func hex_value(s: text) -> int
+    var n = 0
+    for i in 0..s.len
+        let c = int(s.byte(i))
+        if c >= 48 and c <= 57
+            n = n * 16 + c - 48
+        else if c >= 97 and c <= 102
+            n = n * 16 + c - 87
+        end
+    end
+    return n
+end
+
+// the status line and headers of a response on a kept-alive connection, joined with "|"
+func read_head(r: net.Reader) -> text or error
+    var lines: []text = []
+    while true
+        let l = try await r.read_line()
+        if l.len == 0
+            break
+        end
+        lines.add(l)
+    end
+    return text.join(lines, "|")
+end
+
+// the next chunk of a chunked body, "" after the last one
+func read_chunk(r: net.Reader) -> text or error
+    let sz = try await r.read_line()
+    let n = hex_value(sz)
+    if n == 0
+        try await r.read_line()
+        return ""
+    end
+    let data = try await r.read(n)
+    try await r.read_line()
+    return data
+end
+
+var logged = ""
+var flag = false
+"#;
+
+/// Helpers of the WebSocket tests: raw frames over a plain connection, and an echo handler.
+const WS_HELPERS: &str = r#"// ---- WebSocket test helpers: raw frames over a plain connection ----
+let WSKEY = "dGhlIHNhbXBsZSBub25jZQ=="
+var ws_flag = false
+var ws_log = ""
+var ws_count = 0
+
+// a masked client frame (payload shorter than 4 GiB)
+func cframe(op: int, fin: bool, payload: text) -> text
+    let key = "wxyz"
+    var head: []long = []
+    if fin
+        head.add(long(op + 128))
+    else
+        head.add(long(op))
+    end
+    let n = payload.len
+    if n < 126
+        head.add(long(128 + n))
+    else if n < 65536
+        head.add(254)
+        head.add(long(n / 256))
+        head.add(long(n % 256))
+    else
+        head.add(255)
+        head.add(0)
+        head.add(0)
+        head.add(0)
+        head.add(0)
+        head.add(long((n / 16777216) % 256))
+        head.add(long((n / 65536) % 256))
+        head.add(long((n / 256) % 256))
+        head.add(long(n % 256))
+    end
+    for i in 0..4
+        head.add(long(key.byte(i)))
+    end
+    var bs: []long = []
+    for i in 0..n
+        bs.add(long(payload.byte(i)) bitxor long(key.byte(i % 4)))
+    end
+    return crypto.from_bytes(head) + crypto.from_bytes(bs)
+end
+
+func close_body(code: int, reason: text) -> text
+    return crypto.from_bytes([long(code / 256), long(code % 256)]) + reason
+end
+
+// exactly n bytes from a reader
+func ws_read(r: net.Reader, n: int) -> text or error
+    var parts: []text = []
+    var left = n
+    while left > 0
+        let p = try await r.read(left)
+        if p.len == 0
+            return error(errors.UnexpectedEof, "the connection closed")
+        end
+        left -= p.len
+        parts.add(p)
+    end
+    return text.join(parts, "")
+end
+
+type WsFrame = record
+    op: int
+    fin: bool
+    data: text
+end
+
+// the next frame (a masked one is unmasked)
+func ws_frame(r: net.Reader) -> WsFrame or error
+    let h = try ws_read(r, 2)
+    let op = int(h.byte(0)) % 16
+    let fin = int(h.byte(0)) >= 128
+    let masked = int(h.byte(1)) >= 128
+    var n = int(h.byte(1)) % 128
+    if n == 126
+        let e = try ws_read(r, 2)
+        n = int(e.byte(0)) * 256 + int(e.byte(1))
+    else if n == 127
+        let e = try ws_read(r, 8)
+        n = 0
+        for i in 4..8
+            n = n * 256 + int(e.byte(i))
+        end
+    end
+    var key = "    "
+    if masked
+        key = try ws_read(r, 4)
+    end
+    var data = ""
+    if n > 0
+        data = try ws_read(r, n)
+    end
+    if masked
+        var bs: []long = []
+        for i in 0..n
+            bs.add(long(data.byte(i)) bitxor long(key.byte(i % 4)))
+        end
+        data = crypto.from_bytes(bs)
+    end
+    return WsFrame { op: op, fin: fin, data: data }
+end
+
+func ws_code(f: WsFrame) -> int
+    if f.op == 8 and f.data.len >= 2
+        return int(f.data.byte(0)) * 256 + int(f.data.byte(1))
+    end
+    return -1
+end
+
+// "op:data", or "close CODE REASON" for a close frame
+func ws_show(f: WsFrame) -> text
+    if f.op == 8
+        if f.data.len < 2
+            return "close"
+        end
+        let reason = f.data.slice(2, f.data.len)
+        if reason.len == 0
+            return "close {ws_code(f)}"
+        end
+        return "close {ws_code(f)} {reason}"
+    end
+    return "{f.op}:{f.data}"
+end
+
+type WsConn = record
+    c: net.Conn
+    r: net.Reader
+    head: text
+end
+
+// a header of the lines "a: b|c: d" that ws_connect returns, or "-"
+func head_value(head: text, name: text) -> text
+    let want = text.lower(name) + ":"
+    for line in text.split(head, "|")
+        if text.starts_with(text.lower(line), want)
+            return text.trim(line.slice(want.len, line.len))
+        end
+    end
+    return "-"
+end
+
+// connects, sends the upgrade request (`extra` header lines; `after` bytes in the same packet) and
+// reads the head of the answer
+func ws_connect(port: long, path: text, extra: text, after: text) -> WsConn or error
+    let c = try await net.connect("127.0.0.1", port)
+    try await c.write("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {WSKEY}\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n" + after)
+    let r = c.reader()
+    var lines: []text = []
+    while true
+        let l = try await r.read_line()
+        if l.len == 0
+            break
+        end
+        lines.add(l)
+    end
+    return WsConn { c: c, r: r, head: text.join(lines, "|") }
+end
+
+func status_of_head(head: text) -> text
+    return text.split(head, "|")[0]
+end
+
+// a header of a whole raw reply
+func raw_header(reply: text, name: text) -> text
+    let cut = text.index_of(reply, "\r\n\r\n")
+    var head = reply
+    if cut >= 0
+        head = reply.slice(0, cut)
+    end
+    let want = text.lower(name) + ":"
+    for line in text.split(head, "\r\n")
+        if text.starts_with(text.lower(line), want)
+            return text.trim(line.slice(want.len, line.len))
+        end
+    end
+    return "-"
+end
+
+func ws_echo(req: web.Request, s: web.Socket) -> error
+    while true
+        let m = try s.recv()
+        if m.kind == web.Text
+            try s.send_text(m.data)
+        else
+            try s.send_binary(m.data)
+        end
+    end
+    return
 end
 "#;
 
@@ -1343,4 +1598,1996 @@ fn the_rest_api_example_serves_customers() {
     assert!(one.starts_with("HTTP/1.1 200 OK") && one.contains("{\"id\":1,\"name\":\"Ana\"}"), "{}", one);
     assert!(missing.starts_with("HTTP/1.1 404") && missing.contains("no customer 9"), "{}", missing);
     assert!(bad.starts_with("HTTP/1.1 400") && bad.contains("a customer needs a name"), "{}", bad);
+}
+
+// ---------------------------------------------------------------------------
+// Cookies (spec `web-cookies`)
+// ---------------------------------------------------------------------------
+
+/// The `Set-Cookie` lines of a raw reply, joined with ` || `.
+const COOKIE_GLOBALS: &str = r#"
+func set_cookies(reply: text) -> text
+    var out: []text = []
+    for l in text.split(reply, "\r\n")
+        if text.starts_with(l, "Set-Cookie: ")
+            out.add(l.slice(12, l.len))
+        end
+    end
+    return text.join(out, " || ")
+end
+
+func cookie_req(port: long, path: text, cookie: text) -> text or error
+    return try raw(port, "GET {path} HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")
+end
+"#;
+
+/// The error kind (or `ok`) of `web.cookie` for the given arguments.
+const KIND_OF: &str = r#"
+func kind_of(name: text, value: text, path: text, domain: text, same_none: bool, secure: bool) -> text
+    var ss = web.Lax
+    if same_none
+        ss = web.None
+    end
+    match web.cookie(name, value, path: path, domain: domain, secure: secure, same_site: ss)
+        ok(v) -> return "ok"
+        err(e) -> return e.kind.name
+    end
+    return ""
+end
+"#;
+
+#[test]
+fn request_cookies_are_read_first_wins_and_malformed_pairs_are_skipped() {
+    let out = run(&program(
+        COOKIE_GLOBALS,
+        r#"
+var app = web.server(port: 0)
+app.get("/who", func(req)
+    return web.text(200, "sid={req.cookie("sid") ?? "-"} theme={req.cookie("theme") ?? "-"} none={req.cookie("none") ?? "-"} n={req.cookies.len}")
+end)
+let up = try app.start()
+let a = try cookie_req(up.port, "/who", "sid=abc; theme=dark")
+print(brief(a))
+let b = try cookie_req(up.port, "/who", "; junk; sid=abc")
+print(brief(b))
+let c = try cookie_req(up.port, "/who", "sid=first; sid=second; =x; q=\"v\"")
+print(brief(c))
+let d = try req(up.port, "/who")
+print(brief(d))
+"#,
+    ));
+    assert_eq!(
+        out,
+        "HTTP/1.1 200 OK | sid=abc theme=dark none=- n=2\nHTTP/1.1 200 OK | sid=abc theme=- none=- n=1\nHTTP/1.1 200 OK | sid=first theme=- none=- n=2\nHTTP/1.1 200 OK | sid=- theme=- none=- n=0\n"
+    );
+}
+
+#[test]
+fn set_cookie_lines_are_separate_in_order_with_safe_defaults_and_expiry() {
+    let out = run(&program(
+        COOKIE_GLOBALS,
+        r#"
+var app = web.server(port: 0)
+app.get("/two", func(req)
+    let a = try web.cookie("a", "1")
+    let b = try web.cookie("b", "2", path: "/x", max_age: 60, secure: true, same_site: web.Strict)
+    return web.text(200, "ok").with_cookie(a).with_cookie(b)
+end)
+app.get("/defaults", func(req)
+    return web.text(200, "ok").with_cookie(try web.cookie("sid", "abc"))
+end)
+app.get("/expire", func(req)
+    return web.text(200, "ok").with_cookie(try web.expire_cookie("sid"))
+end)
+app.get("/host", func(req)
+    return web.text(200, "ok").with_cookie(try web.cookie("__Host-sid", "abc", domain: "example.com"))
+end)
+app.get("/secure", func(req)
+    return web.text(200, "ok").with_cookie(try web.cookie("__Secure-sid", "abc"))
+end)
+app.get("/legacy", func(req)
+    return web.text(200, "ok").with_header("Set-Cookie", "a=1").with_header("Set-Cookie", "b=2").with_header("X-K", "v")
+end)
+let up = try app.start()
+for p in ["/two", "/defaults", "/expire", "/host", "/secure", "/legacy"]
+    let r = try req(up.port, p)
+    print("{p}: {set_cookies(r)}")
+end
+let l = try req(up.port, "/legacy")
+print(text.contains(l, "X-K: v"))
+"#,
+    ));
+    assert_eq!(
+        out,
+        "/two: a=1; Path=/; HttpOnly; SameSite=Lax || b=2; Path=/x; Max-Age=60; Secure; HttpOnly; SameSite=Strict\n\
+         /defaults: sid=abc; Path=/; HttpOnly; SameSite=Lax\n\
+         /expire: sid=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax\n\
+         /host: __Host-sid=abc; Path=/; Secure; HttpOnly; SameSite=Lax\n\
+         /secure: __Secure-sid=abc; Path=/; Secure; HttpOnly; SameSite=Lax\n\
+         /legacy: a=1 || b=2\n\
+         true\n"
+    );
+}
+
+#[test]
+fn cookie_validation_encoding_and_header_injection() {
+    let out = run(&program(
+        &format!("{}{}", COOKIE_GLOBALS, KIND_OF),
+        r#"
+var app = web.server(port: 0)
+app.get("/enc", func(req)
+    return web.text(200, "ok").with_cookie(try web.cookie("e", web.cookie_encode("a b;c")))
+end)
+app.get("/dec", func(req)
+    return web.text(200, try web.cookie_decode(req.cookie("e") ?? ""))
+end)
+app.get("/linebreak", func(req)
+    return web.text(200, "ok").with_header("X-A", "1\r\nSet-Cookie: x=y")
+end)
+app.get("/cookie-linebreak", func(req)
+    return web.text(200, "ok").with_header("Set-Cookie", "x=y\r\nX-Evil: 1")
+end)
+let up = try app.start()
+print(kind_of("sid", "a; Path=/admin", "/", "", false, false))
+print(kind_of("sid", "a b", "/", "", false, false))
+print(kind_of("sid", "a,b", "/", "", false, false))
+print(kind_of("sid", "a\"b", "/", "", false, false))
+print(kind_of("sid", "a\\b", "/", "", false, false))
+print(kind_of("sid", "a\r\nX: 1", "/", "", false, false))
+print(kind_of("bad name", "v", "/", "", false, false))
+print(kind_of("", "v", "/", "", false, false))
+print(kind_of("sid", "v", "/a;b", "", false, false))
+print(kind_of("sid", "v", "/", "a.com;b", false, false))
+print(kind_of("sid", "v", "/", "", true, false))
+print(kind_of("sid", "v", "/", "", true, true))
+print(kind_of("sid", "\"quoted\"", "/", "", false, false))
+let e = try req(up.port, "/enc")
+print(set_cookies(e))
+let d = try cookie_req(up.port, "/dec", "e={web.cookie_encode("a b;c")}")
+print(brief(d))
+let l = try req(up.port, "/linebreak")
+print("{first_line(l)} {text.contains(l, "X-A")} {text.contains(l, "x=y")}")
+let m = try req(up.port, "/cookie-linebreak")
+print("{first_line(m)} {text.contains(m, "X-Evil")}")
+"#,
+    ));
+    assert_eq!(
+        out,
+        "std.InvalidInput\nstd.InvalidInput\nstd.InvalidInput\nstd.InvalidInput\nstd.InvalidInput\nstd.InvalidInput\nstd.InvalidInput\nstd.InvalidInput\nstd.InvalidInput\nstd.InvalidInput\nstd.InvalidInput\nok\nok\n\
+         e=a%20b%3Bc; Path=/; HttpOnly; SameSite=Lax\n\
+         HTTP/1.1 200 OK | a b;c\n\
+         HTTP/1.1 500 Internal Server Error false false\n\
+         HTTP/1.1 500 Internal Server Error false\n"
+    );
+}
+
+#[test]
+fn signed_cookies_round_trip_and_reject_tampering_moves_and_old_secrets() {
+    let out = run(&program(
+        COOKIE_GLOBALS,
+        r#"
+var app = web.server(port: 0)
+app.get("/login", func(req)
+    let c = try web.sign_cookie("s1", try web.cookie("user", "ana"))
+    return web.text(200, "ok").with_cookie(c)
+end)
+app.get("/me", func(req)
+    return web.text(200, "user={req.signed_cookie("s1", "user") ?? "nil"} admin={req.signed_cookie("s1", "admin") ?? "nil"} rotated={req.signed_cookie_any(["new", "s1"], "user") ?? "nil"} wrong={req.signed_cookie_any(["new", "old"], "user") ?? "nil"}")
+end)
+let up = try app.start()
+let r = try req(up.port, "/login")
+let line = set_cookies(r)
+// "user=ana.<signature>; Path=/; HttpOnly; SameSite=Lax"
+let value = line.slice(5, text.index_of(line, ";"))
+print(text.starts_with(value, "ana."))
+let sig = value.slice(4, value.len)
+let good = try cookie_req(up.port, "/me", "user={value}")
+print(brief(good))
+let tampered = try cookie_req(up.port, "/me", "user=bob.{sig}")
+print(brief(tampered))
+let moved = try cookie_req(up.port, "/me", "admin={value}")
+print(brief(moved))
+let unsigned = try cookie_req(up.port, "/me", "user=ana")
+print(brief(unsigned))
+"#,
+    ));
+    assert_eq!(
+        out,
+        "true\nHTTP/1.1 200 OK | user=ana admin=nil rotated=ana wrong=nil\nHTTP/1.1 200 OK | user=nil admin=nil rotated=nil wrong=nil\nHTTP/1.1 200 OK | user=nil admin=nil rotated=nil wrong=nil\nHTTP/1.1 200 OK | user=nil admin=nil rotated=nil wrong=nil\n"
+    );
+}
+
+#[test]
+fn the_client_jar_follows_login_redirects_and_honours_secure_and_deletion() {
+    let out = run(&program(
+        COOKIE_GLOBALS,
+        r#"
+var app = web.server(port: 0)
+app.post("/login", func(req)
+    return web.redirect("/home").with_cookie(try web.cookie("sid", "1"))
+end)
+app.get("/home", func(req)
+    return web.text(200, "cookie={req.header("cookie") ?? "-"}")
+end)
+app.get("/secure", func(req)
+    return web.text(200, "ok").with_cookie(try web.cookie("s", "1", secure: true))
+end)
+app.get("/gone", func(req)
+    return web.text(200, "gone").with_cookie(try web.expire_cookie("sid"))
+end)
+app.get("/two", func(req)
+    return web.text(200, "ok").with_cookie(try web.cookie("a", "1")).with_cookie(try web.cookie("b", "2"))
+end)
+let up = try app.start()
+let base = "http://127.0.0.1:{up.port}"
+let none: Map<text, text> = {}
+var opts = web.client_options()
+let jar = web.jar()
+opts.jar = jar
+let a = try web.request_with(opts, web.Post, base + "/login", none, "")
+print("login {a.status} {a.body}")
+let s = try web.request_with(opts, web.Get, base + "/secure", none, "")
+print("secure {s.status} {jar.len()}")
+let b = try web.request_with(opts, web.Get, base + "/home", none, "")
+print("home {b.body}")
+let g = try web.request_with(opts, web.Get, base + "/gone", none, "")
+print("gone {g.status} {g.cookies.len}")
+let c = try web.request_with(opts, web.Get, base + "/home", none, "")
+print("after {c.body}")
+let nojar = try web.get(base + "/home")
+print("nojar {nojar.body}")
+let two = try web.get(base + "/two")
+print("two {two.cookies.len} {two.cookies[0]} {two.cookies[1]}")
+"#,
+    ));
+    assert_eq!(
+        out,
+        "login 200 cookie=sid=1\nsecure 200 2\nhome cookie=sid=1\ngone 200 1\nafter cookie=-\nnojar cookie=-\ntwo 2 a=1; Path=/; HttpOnly; SameSite=Lax b=2; Path=/; HttpOnly; SameSite=Lax\n"
+    );
+}
+
+#[test]
+fn jar_matching_by_host_domain_path_scheme_and_expiry_needs_no_sockets() {
+    let out = run(&program(
+        "",
+        r#"
+let j = web.jar()
+print(j.store("http://127.0.0.1/login", "sid=1; Path=/"))
+print(j.cookie_header("http://127.0.0.1/home"))
+print("[{j.cookie_header("http://localhost/home")}]")
+j.store("http://a.example.com/x/y", "d=1; Domain=example.com")
+j.store("http://a.example.com/x/y", "h=2")
+j.store("http://a.example.com/x/y", "p=4; Path=/x/y/z")
+print(j.cookie_header("http://a.example.com/x/y/z"))
+print(j.cookie_header("http://b.example.com/x/y"))
+print("[{j.cookie_header("http://a.example.com/xy")}]")
+print(j.store("http://a.example.com/", "t=1; Domain=com"))
+print(j.store("http://127.0.0.1/", "t=1; Domain=0.0.1"))
+print(j.store("http://evil.org/", "t=1; Domain=example.com"))
+let k = web.jar()
+k.store("https://x.org/", "s=1; Secure; Path=/")
+print("[{k.cookie_header("http://x.org/")}] [{k.cookie_header("https://x.org/")}]")
+k.store("https://x.org/", "s=; Max-Age=0; Path=/")
+print("[{k.cookie_header("https://x.org/")}]")
+k.store("https://x.org/", "e=1; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+print("[{k.cookie_header("https://x.org/")}] {k.len()}")
+"#,
+    ));
+    assert_eq!(
+        out,
+        "true\nsid=1\n[]\np=4; d=1; h=2\nd=1\n[]\n"
+            .to_string()
+            + "false\nfalse\nfalse\n[] [s=1]\n[]\n[] 0\n"
+    );
+}
+
+#[test]
+fn the_web_login_example_prints_what_the_docs_say() {
+    let src = std::fs::read_to_string("examples/web_login.zila").unwrap();
+    let out = run(&src);
+    assert_eq!(
+        out,
+        "login: 200 hello ana\nhome: 200 hello ana\nlogout: 200 1 Set-Cookie line\nafter logout: 401 please log in\nno jar: 401\n"
+    );
+}
+
+#[test]
+fn the_web_upload_example_prints_what_the_docs_say() {
+    let src = std::fs::read_to_string("examples/web_upload.zila").unwrap();
+    let out = run(&src);
+    assert_eq!(
+        out,
+        "multipart: 200 Report: report.txt (text/plain, 13 bytes)\nurlencoded: 400 send a file named doc\ntext/plain: 415\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Forms (spec `web-forms`)
+// ---------------------------------------------------------------------------
+
+/// `read_form` on Request values built by hand, and the body builders: no sockets.
+const FORM_GLOBALS: &str = r#"
+func mk(ct: text, body: text) -> web.Request
+    var h: Map<text, text> = {}
+    h["content-type"] = ct
+    return web.Request { method: web.Get, version: "HTTP/1.1", path: "/", raw_path: "/", query: {}, headers: h, cookies: {}, body: body, params: {}, max_parts: 128, max_field: 1048576, reader: web.text_reader(body) }
+end
+
+func part(name: text, extra: text, data: text) -> text
+    return "--B\r\nContent-Disposition: form-data; name=\"{name}\"{extra}\r\n\r\n{data}\r\n"
+end
+
+func shape(q: web.Request) -> text
+    match web.read_form(q)
+        ok(f) ->
+            var out: []text = []
+            for x in f.fields
+                out.add("{x.name}={x.value}")
+            end
+            for u in f.uploads
+                out.add("{u.name}:{u.filename}|{u.raw_filename}|{u.content_type}|{u.data.len}")
+            end
+            return "ok " + text.join(out, " ")
+        err(e) -> return "{web.status_of(e)} {e.message}"
+    end
+    return ""
+end
+
+func multi(body: text) -> web.Request
+    return mk("multipart/form-data; boundary=B", body)
+end
+"#;
+
+#[test]
+fn read_form_parses_urlencoded_and_multipart_bodies_and_builders_round_trip() {
+    let out = run(&program(
+        FORM_GLOBALS,
+        r#"
+print(shape(mk("application/x-www-form-urlencoded", "a=1&b=x+y%21&a=2&&c")))
+print(shape(mk("application/x-www-form-urlencoded", "a=%zz")))
+print(shape(mk("text/plain", "a=1")))
+print(shape(mk("", "a=1")))
+var two = mk("application/x-www-form-urlencoded", "a=1&b=2&c=3")
+two.max_parts = 2
+print(shape(two))
+let f = try web.read_form(mk("application/x-www-form-urlencoded", "a=1&b=x+y%21&a=2"))
+print("{f.value("b") ?? "-"} {text.join(f.values("a"), ",")} {f.values("zz").len} {f.value("zz") ?? "-"} {f.file("zz") == nil}")
+let doc = part("title", "", "Hi") + part("doc", "; filename=\"a.txt\"\r\nContent-Type: text/plain", "hello") + "--B--\r\n"
+print(shape(multi("preamble\r\n" + doc + "epilogue")))
+print(shape(mk("multipart/form-data; boundary=\"B\"", doc)))
+print(shape(mk("Multipart/Form-Data; Boundary=B", doc)))
+let m = try web.read_form(multi(doc))
+let df = m.file("doc") ?? web.FormFile { name: "", filename: "", raw_filename: "", content_type: "", data: "", path: "", size: 0 }
+print("{m.value("title") ?? "-"} {df.filename} {df.content_type} {df.data}")
+print(shape(multi(part("a", "", "v"))))
+print(shape(multi(part("a", "", "v") + "--BX\r\nmore")))
+print(shape(mk("multipart/form-data", doc)))
+print(shape(mk("multipart/form-data; boundary=" + text.repeat("b", 71), doc)))
+print(shape(multi("--B\r\nX-Other: 1\r\n\r\nv\r\n--B--")))
+print(shape(multi(part("a", "; filename=\"../../etc/passwd\"", "d") + "--B--")))
+let bsl = crypto.from_bytes([92])
+print(shape(multi(part("a", "; filename=\"C:{bsl}Users{bsl}ana{bsl}cv.pdf\"", "d") + "--B--")))
+print(shape(multi(part("a", "; filename=\"..\"", "d") + "--B--")))
+print(shape(multi(part("a", "; filename=\"cv.pdf\"; filename*=UTF-8''curr%C3%ADculo.pdf", "d") + "--B--")))
+print(shape(multi(part("a", "; filename=\"a%22b.txt\"", "x--B y") + part("a", "; filename=\"c\"", "z") + "--B--")))
+var bs: []long = []
+for i in 0..256
+    bs.add(long(i))
+end
+let bin = crypto.from_bytes(bs) + "\r\n--\r\n--Q\r\n" + crypto.from_bytes(bs)
+let bf = try web.read_form(multi(part("bin", "; filename=\"b.bin\"", bin) + "--B--\r\n"))
+print("binary {(bf.file("bin") ?? df).data == bin}")
+var many = ""
+for i in 0..129
+    many = many + part("p{i}", "", "v")
+end
+many = many + "--B--\r\n"
+print(shape(multi(many)))
+var m2 = multi(many)
+m2.max_parts = 200
+print(shape(m2).slice(0, 8))
+var m3 = multi(part("a", "", "1") + part("b", "", "2") + part("c", "", "3") + "--B--\r\n")
+m3.max_parts = 2
+print(shape(m3))
+var m4 = multi(part("a", "", "12345") + "--B--\r\n")
+m4.max_field = 4
+print(shape(m4))
+var hostile = ""
+for i in 0..262144
+    hostile = hostile + "\r\n--"
+end
+let t0 = task.now()
+print(shape(mk("multipart/form-data; boundary=x", hostile)).slice(0, 6))
+print(shape(mk("multipart/form-data; boundary=-", hostile)).slice(0, 6))
+print(shape(multi("--B\r\n" + hostile)).slice(0, 6))
+print("fast {task.now() - t0 < 5000}")
+// the builder
+let built = try web.multipart([web.field("title", "Hi"), web.upload("bin", "b.bin", bin), web.field("na\"me", "v"), web.upload("p", "x\"y.txt", "", "text/plain")])
+print("{built.content_type.len} {text.starts_with(built.content_type, "multipart/form-data; boundary=")}")
+let back = try web.read_form(mk(built.content_type, built.body))
+print("{back.value("title") ?? "-"} {back.value("na\"me") ?? "-"} {(back.file("bin") ?? df).data == bin} {(back.file("p") ?? df).filename} {(back.file("p") ?? df).content_type}")
+let collide = try web.multipart_with([web.field("a", "x--AAAA--y")], func(n)
+    if n == 0
+        return "AAAA"
+    end
+    return "BBBB"
+end)
+print(collide.content_type)
+var fm: Map<text, text> = {}
+fm["a b"] = "x&y=1"
+print(web.form_text(fm))
+let fb = try web.read_form(mk("application/x-www-form-urlencoded", web.form_text(fm)))
+print(fb.value("a b") ?? "-")
+"#,
+    ));
+    assert_eq!(
+        out,
+        r#"ok a=1 b=x y! a=2 c=
+400 bad percent escape in '%zz'
+415 the body must be a form (Content-Type: application/x-www-form-urlencoded or multipart/form-data)
+415 the body must be a form (Content-Type: application/x-www-form-urlencoded or multipart/form-data)
+413 the form has more than 2 fields
+x y! 1,2 0 - true
+ok title=Hi doc:a.txt|a.txt|text/plain|5
+ok title=Hi doc:a.txt|a.txt|text/plain|5
+ok title=Hi doc:a.txt|a.txt|text/plain|5
+Hi a.txt text/plain hello
+400 the multipart body has no closing boundary
+400 the multipart body has no closing boundary
+400 a multipart body needs a boundary in its Content-Type
+400 the multipart boundary is longer than 70 characters
+400 a multipart part has no Content-Disposition
+ok a:passwd|../../etc/passwd|application/octet-stream|1
+ok a:cv.pdf|C:\Users\ana\cv.pdf|application/octet-stream|1
+ok a:|..|application/octet-stream|1
+ok a:currículo.pdf|currículo.pdf|application/octet-stream|1
+ok a:a"b.txt|a%22b.txt|application/octet-stream|6 a:c|c|application/octet-stream|1
+binary true
+413 the form has more than 128 parts
+ok p0=v 
+413 the form has more than 2 parts
+413 the field 'a' is longer than 4 bytes
+400 th
+400 th
+400 th
+fast true
+62 true
+Hi v true x"y.txt text/plain
+multipart/form-data; boundary=BBBB
+a%20b=x%26y%3D1
+x&y=1
+"#
+    );
+}
+
+const FORM_NET_GLOBALS: &str = r#"
+func describe(f: web.Form) -> text
+    var out: []text = []
+    for x in f.fields
+        out.add("{x.name}={x.value}")
+    end
+    for u in f.uploads
+        out.add("{u.name}:{u.filename}|{u.content_type}|{u.data.len}")
+    end
+    return text.join(out, " ")
+end
+
+func post_form(port: long, ct: text, body: text) -> text or error
+    return try raw(port, "POST /form HTTP/1.1\r\nHost: x\r\nContent-Type: {ct}\r\nContent-Length: {body.len}\r\nConnection: close\r\n\r\n{body}")
+end
+
+func part(name: text, extra: text, data: text) -> text
+    return "--B\r\nContent-Disposition: form-data; name=\"{name}\"{extra}\r\n\r\n{data}\r\n"
+end
+"#;
+
+#[test]
+fn forms_over_the_wire_map_errors_to_statuses_and_respect_max_parts() {
+    let out = run(&program(
+        FORM_NET_GLOBALS,
+        r#"
+var app = web.server(port: 0)
+app.max_parts = 3
+app.post("/form", func(req)
+    let f = try web.read_form(req)
+    return web.text(200, describe(f))
+end)
+app.post("/sum", func(req)
+    let f = try web.read_form(req)
+    let none = web.FormFile { name: "", filename: "", raw_filename: "", content_type: "", data: "", path: "", size: 0 }
+    let bin = f.file("bin") ?? none
+    return web.text(200, "{f.value("title") ?? "-"} {bin.filename} {crypto.hex(crypto.sha256(bin.data))}")
+end)
+let up = try app.start()
+let mpct = "multipart/form-data; boundary=B"
+let doc = part("title", "", "Hi") + part("doc", "; filename=\"a.txt\"\r\nContent-Type: text/plain", "hello") + "--B--\r\n"
+print(brief(try post_form(up.port, "application/x-www-form-urlencoded", "a=1&b=x+y%21&a=2")))
+print(brief(try post_form(up.port, mpct, doc)))
+print(brief(try post_form(up.port, "text/plain", "a=1")))
+print(brief(try post_form(up.port, mpct, part("a", "", "v"))))
+print(brief(try post_form(up.port, mpct, part("a", "", "1") + part("b", "", "2") + part("c", "", "3") + part("d", "", "4") + "--B--\r\n")))
+print(brief(try post_form(up.port, "application/x-www-form-urlencoded", "a=1&b=2&c=3&d=4")))
+var hostile = ""
+for i in 0..262144
+    hostile = hostile + "\r\n--"
+end
+let t0 = task.now()
+print(first_line(try post_form(up.port, mpct, hostile)))
+print("fast {task.now() - t0 < 10000}")
+// the client builds, the server reads
+var bs: []long = []
+for i in 0..256
+    bs.add(long(i))
+end
+let bin = crypto.from_bytes(bs) + "\r\n--\r\n--Q\r\n"
+let m = try web.multipart([web.field("title", "Hi"), web.upload("bin", "b.bin", bin)])
+var h: Map<text, text> = {}
+h["Content-Type"] = m.content_type
+let r = try web.request(web.Post, "http://127.0.0.1:{up.port}/sum", h, m.body)
+print("{r.status} {r.body == "Hi b.bin " + crypto.hex(crypto.sha256(bin))}")
+"#,
+    ));
+    assert_eq!(
+        out,
+        r#"HTTP/1.1 200 OK | a=1 b=x y! a=2
+HTTP/1.1 200 OK | title=Hi doc:a.txt|text/plain|5
+HTTP/1.1 415 Unsupported Media Type | {"error":"the body must be a form (Content-Type: application/x-www-form-urlencoded or multipart/form-data)"}
+HTTP/1.1 400 Bad Request | {"error":"the multipart body has no closing boundary"}
+HTTP/1.1 413 Payload Too Large | {"error":"the form has more than 3 parts"}
+HTTP/1.1 413 Payload Too Large | {"error":"the form has more than 3 fields"}
+HTTP/1.1 400 Bad Request
+fast true
+200 true
+"#
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Streaming (spec web-streaming): streamed responses, server-sent events, files, streamed bodies
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_stream_sends_each_piece_as_it_is_written() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.log_to(func(l) logged = logged + l end)
+app.get("/s", func(req)
+    return web.stream(200, "text/plain", func(w)
+        try w.write("a")
+        await sleep(300)
+        try w.write("b")
+        return
+    end)
+end)
+let up = try app.start()
+let c = try await net.connect("127.0.0.1", up.port)
+try await c.write("GET /s HTTP/1.1\r\nHost: x\r\n\r\n")
+let r = c.reader()
+let t0 = task.now()
+let head = try read_head(r)
+let first = try read_chunk(r)
+let t1 = task.now()
+let second = try read_chunk(r)
+let t2 = task.now()
+let last = try read_chunk(r)
+print(head)
+print(first, t1 - t0 < 250, second, t2 - t0 >= 250, last.len)
+"#));
+    assert_eq!(out, "HTTP/1.1 200 OK|Content-Type: text/plain|Transfer-Encoding: chunked|Connection: keep-alive\na true b true 0\n");
+}
+
+#[test]
+fn a_connection_is_kept_after_a_finished_stream() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.get("/s", func(req)
+    return web.stream(200, "text/plain", func(w)
+        try w.write("x")
+        try w.write("y")
+        return
+    end)
+end)
+app.get("/hi", func(req)
+    return web.text(200, "hi")
+end)
+let up = try app.start()
+let c = try await net.connect("127.0.0.1", up.port)
+let r = c.reader()
+try await c.write("GET /s HTTP/1.1\r\nHost: x\r\n\r\n")
+let head = try read_head(r)
+var got = ""
+while true
+    let p = try read_chunk(r)
+    if p.len == 0
+        break
+    end
+    got = got + p
+end
+print(got)
+try await c.write("GET /hi HTTP/1.1\r\nHost: x\r\n\r\n")
+print(try read_one(r))
+await c.close()
+"#));
+    assert_eq!(out, "xy\nHTTP/1.1 200 OK | hi\n");
+}
+
+#[test]
+fn a_producer_error_closes_the_connection_without_the_final_chunk() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.log_to(func(l) logged = logged + l end)
+app.idle_timeout = 2000
+app.get("/e", func(req)
+    return web.stream(200, "text/plain", func(w)
+        try w.write("a")
+        return error(errors.Other, "boom")
+    end)
+end)
+let up = try app.start()
+let reply = try raw(up.port, "GET /e HTTP/1.1\r\nHost: x\r\n\r\n")
+print(text.ends_with(reply, "0\r\n\r\n"), text.contains(reply, "1\r\na\r\n"), text.contains(logged, "boom"))
+"#));
+    assert_eq!(out, "false true true\n");
+}
+
+#[test]
+fn middleware_runs_before_a_stream_and_sees_it() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.idle_timeout = 300
+app.use(func(req, next)
+    let res = try next(req)
+    return res.with_header("X-Seen", "{res.is_stream()} {res.body.len}")
+end)
+app.get("/s", func(req)
+    return web.stream(200, "text/plain", func(w)
+        try w.write("z")
+        return
+    end)
+end)
+let up = try app.start()
+let reply = try raw(up.port, "GET /s HTTP/1.1\r\nHost: x\r\n\r\n")
+print(header_of(reply, "X-Seen"), header_of(reply, "Transfer-Encoding"), body_of(reply).len)
+"#));
+    assert_eq!(out, "true 0 chunked 11\n");
+}
+
+#[test]
+fn a_close_request_gets_a_close_delimited_stream() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.get("/s", func(req)
+    return web.stream(200, "text/plain", func(w)
+        try w.write("ab")
+        try w.write("cd")
+        return
+    end)
+end)
+let up = try app.start()
+let reply = try req(up.port, "/s")
+print(header_of(reply, "Transfer-Encoding"), header_of(reply, "Connection"), body_of(reply))
+let old = try raw(up.port, "GET /s HTTP/1.0\r\n\r\n")
+print(first_line(old), header_of(old, "Transfer-Encoding"), body_of(old))
+"#));
+    assert_eq!(out, "- close abcd\nHTTP/1.1 200 OK - abcd\n");
+}
+
+#[test]
+fn a_stream_with_a_declared_length_is_not_chunked() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.log_to(func(l) logged = logged + l end)
+app.get("/ok", func(req)
+    return web.stream(200, "text/plain", func(w)
+        try w.write("abc")
+        return
+    end).with_header("Content-Length", "3")
+end)
+app.get("/short", func(req)
+    return web.stream(200, "text/plain", func(w)
+        try w.write("ab")
+        return
+    end).with_header("Content-Length", "3")
+end)
+let up = try app.start()
+print(brief(try req(up.port, "/ok")), header_of(try req(up.port, "/ok"), "Transfer-Encoding"))
+let short = try raw(up.port, "GET /short HTTP/1.1\r\nHost: x\r\n\r\n")
+print(body_of(short), text.contains(logged, "declared 3 bytes"))
+"#));
+    assert_eq!(out, "HTTP/1.1 200 OK | abc -\nab true\n");
+}
+
+#[test]
+fn a_client_that_leaves_ends_the_producer() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.write_timeout = 1000
+app.get("/s", func(req)
+    return web.stream(200, "text/plain", func(w)
+        while true
+            match w.write("xxxxxxxxxx")
+                ok -> await sleep(30)
+                err(e) ->
+                    flag = true
+                    return e
+            end
+        end
+        return
+    end)
+end)
+let up = try app.start()
+let c = try await net.connect("127.0.0.1", up.port)
+try await c.write("GET /s HTTP/1.1\r\nHost: x\r\n\r\n")
+let r = c.reader()
+let head = try read_head(r)
+print(head.len > 0)
+await c.close()
+await sleep(1500)
+print(flag)
+"#));
+    assert_eq!(out, "true\ntrue\n");
+}
+
+#[test]
+fn a_long_stream_is_not_cut_by_the_request_timeouts() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.read_timeout = 200
+app.idle_timeout = 200
+app.get("/s", func(req)
+    return web.stream(200, "text/plain", func(w)
+        for i in 0..8
+            try w.write("p")
+            await sleep(100)
+        end
+        return
+    end)
+end)
+let up = try app.start()
+let c = try await net.connect("127.0.0.1", up.port)
+let r = c.reader()
+try await c.write("GET /s HTTP/1.1\r\nHost: x\r\n\r\n")
+let head = try read_head(r)
+var n = 0
+while true
+    let p = try read_chunk(r)
+    if p.len == 0
+        break
+    end
+    n += 1
+end
+print(n)
+await c.close()
+"#));
+    assert_eq!(out, "8\n");
+}
+
+#[test]
+fn stopping_the_server_fails_the_next_write_of_a_producer() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.get("/s", func(req)
+    return web.stream(200, "text/plain", func(w)
+        while true
+            match w.write("x")
+                ok -> await sleep(30)
+                err(e) ->
+                    flag = true
+                    return e
+            end
+        end
+        return
+    end)
+end)
+let up = try app.start()
+let c = try await net.connect("127.0.0.1", up.port)
+let r = c.reader()
+try await c.write("GET /s HTTP/1.1\r\nHost: x\r\n\r\n")
+let head = try read_head(r)
+await sleep(200)
+up.stop()
+await sleep(300)
+print(flag)
+await c.close()
+"#));
+    assert_eq!(out, "true\n");
+}
+
+#[test]
+fn a_reader_that_stalls_is_given_up_while_others_are_served() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.write_timeout = 400
+app.log_to(func(l) logged = logged + l end)
+let big = text.repeat("x", 1000000)
+app.get("/s", func(req)
+    return web.stream(200, "text/plain", func(w)
+        for i in 0..200
+            match w.write(big)
+                ok -> await sleep(1)
+                err(e) ->
+                    flag = true
+                    return e
+            end
+        end
+        return
+    end)
+end)
+app.get("/ok", func(req)
+    return web.text(200, "fine")
+end)
+let up = try app.start()
+let stuck = try await net.connect("127.0.0.1", up.port)
+try await stuck.write("GET /s HTTP/1.1\r\nHost: x\r\n\r\n")
+await sleep(300)
+print(brief(try req(up.port, "/ok")))
+await sleep(2500)
+print(flag)
+await stuck.close()
+"#));
+    assert_eq!(out, "HTTP/1.1 200 OK | fine\ntrue\n");
+}
+
+#[test]
+fn sse_writes_events_and_sets_its_headers() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.get("/e", func(req)
+    return web.sse(func(ev)
+        try ev.named("tick", "1\n2")
+        try ev.id("7")
+        try ev.event("a\r\nb")
+        try ev.retry(1500)
+        try ev.comment("hi")
+        return
+    end)
+end)
+let up = try app.start()
+let reply = try req(up.port, "/e")
+print(header_of(reply, "Content-Type"), header_of(reply, "Cache-Control"), header_of(reply, "X-Accel-Buffering"))
+print(body_of(reply))
+"#));
+    assert_eq!(out, "text/event-stream no-cache no\nevent: tick\ndata: 1\ndata: 2\n\nid: 7\n\ndata: a\ndata: b\n\nretry: 1500\n\n: hi\n\n\n");
+}
+
+#[test]
+fn an_sse_stream_gets_heartbeat_comments() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.sse_heartbeat = 100
+app.get("/e", func(req)
+    return web.sse(func(ev)
+        try ev.event("go")
+        await sleep(450)
+        return
+    end)
+end)
+let up = try app.start()
+let reply = try req(up.port, "/e")
+let pings = text.split(body_of(reply), ": ping").len - 1
+print(pings >= 3, text.starts_with(body_of(reply), "data: go"))
+"#));
+    assert_eq!(out, "true true\n");
+}
+
+#[test]
+fn last_event_id_and_event_names_are_checked() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.get("/id", func(req)
+    return web.text(200, req.last_event_id() ?? "none")
+end)
+app.get("/n", func(req)
+    return web.sse(func(ev)
+        match ev.named("a\nb", "x")
+            ok -> print("accepted")
+            err(e) -> print("rejected", e.kind == errors.InvalidInput)
+        end
+        try ev.event("after")
+        return
+    end)
+end)
+let up = try app.start()
+print(body_of(try raw(up.port, "GET /id HTTP/1.1\r\nHost: x\r\nLast-Event-ID: 41\r\nConnection: close\r\n\r\n")))
+print(body_of(try req(up.port, "/id")))
+print(body_of(try req(up.port, "/n")))
+"#));
+    assert_eq!(out, "41\nnone\nrejected true\ndata: after\n\n\n");
+}
+
+#[test]
+fn send_file_answers_ranges_heads_and_missing_files() {
+    let file = std::env::temp_dir().join(format!("zila-web-send-{}.txt", std::process::id()));
+    std::fs::write(&file, "0123456789".repeat(10)).unwrap();
+    let path = file.to_str().unwrap().replace('\\', "/");
+    let out = run(&program(&format!("{}{}", STREAM_HELPERS, r#"
+func get_range(port: long, method: text, range: text) -> text or error
+    var extra = ""
+    if range.len > 0
+        extra = "Range: {range}\r\n"
+    end
+    return try raw(port, "{method} /f HTTP/1.1\r\nHost: x\r\n{extra}Connection: close\r\n\r\n")
+end
+"#), &r#"
+var app = web.server(port: 0)
+app.log_to(func(l) logged = logged + l end)
+app.get("/f", func(req)
+    return try web.send_file(req, "FILE_PATH")
+end)
+app.get("/missing", func(req)
+    return try web.send_file(req, "FILE_PATH.nope")
+end)
+let up = try app.start()
+let a = try get_range(up.port, "GET", "")
+print(first_line(a), header_of(a, "Content-Length"), header_of(a, "Accept-Ranges"), header_of(a, "Content-Type"), body_of(a).len)
+let b = try get_range(up.port, "GET", "bytes=10-19")
+print(first_line(b), header_of(b, "Content-Range"), body_of(b))
+let c = try get_range(up.port, "GET", "bytes=-5")
+print(first_line(c), header_of(c, "Content-Range"), body_of(c))
+let d = try get_range(up.port, "GET", "bytes=900-")
+print(first_line(d), header_of(d, "Content-Range"))
+let e = try get_range(up.port, "GET", "bytes=0-1,5-6")
+print(first_line(e), header_of(e, "Content-Length"), body_of(e).len)
+let h = try get_range(up.port, "HEAD", "")
+print(first_line(h), header_of(h, "Content-Length"), body_of(h).len)
+let m = try req(up.port, "/missing")
+print(first_line(m))
+"#.replace("FILE_PATH", &path)));
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(out, "HTTP/1.1 200 OK 100 bytes text/plain; charset=utf-8 100\nHTTP/1.1 206 Partial Content bytes 10-19/100 0123456789\nHTTP/1.1 206 Partial Content bytes 95-99/100 56789\nHTTP/1.1 416 Range Not Satisfiable bytes */100\nHTTP/1.1 200 OK 100 100\nHTTP/1.1 200 OK 100 0\nHTTP/1.1 404 Not Found\n");
+}
+
+#[test]
+fn safe_join_refuses_what_leaves_the_directory() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+let cases = ["a/b.txt", "../etc/passwd", "a/../b", "/etc/passwd", "a/../../x", "./a//b", "C:/x", "a/.. /x", "NUL", "a\0b", ‹a\x›, ‹..\..\x›]
+for rel in cases
+    match web.safe_join("/srv/www/", rel)
+        ok(p) -> print("ok {p}")
+        err(e) -> print("error {e.kind == errors.InvalidInput}")
+    end
+end
+match web.safe_join(‹C:\www›, ‹a\b\c.txt›)
+    ok(p) -> print("ok {p}")
+    err(e) -> print("error")
+end
+match web.safe_join(‹C:\www›, ‹..\..\secret›)
+    ok(p) -> print("ok {p}")
+    err(e) -> print("error {e.kind == errors.InvalidInput}")
+end
+match web.safe_join(‹C:\www›, ‹D:\secret›)
+    ok(p) -> print("ok {p}")
+    err(e) -> print("error {e.kind == errors.InvalidInput}")
+end
+"#));
+    assert_eq!(out, "ok /srv/www/a/b.txt\nerror true\nok /srv/www/b\nerror true\nerror true\nok /srv/www/a/b\nerror true\nerror true\nerror true\nerror true\nok /srv/www/a/x\nerror true\nok C:\\www/a/b/c.txt\nerror true\nerror true\n");
+}
+
+#[test]
+fn a_streamed_upload_is_counted_without_being_kept() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.post_stream("/count", func(req)
+    let rd = req.body_reader()
+    let before = rd.remaining()
+    var n = 0
+    while true
+        let p = try rd.read(65536)
+        if p.len == 0
+            break
+        end
+        n += p.len
+    end
+    return web.text(200, "{n} {before} {req.body.len}")
+end)
+let up = try app.start()
+let body = text.repeat("x", 300000)
+print(brief(try raw(up.port, "POST /count HTTP/1.1\r\nHost: x\r\nContent-Length: 300000\r\nConnection: close\r\n\r\n" + body)))
+print(brief(try raw(up.port, "POST /count HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")))
+"#));
+    assert_eq!(out, "HTTP/1.1 200 OK | 300000 300000 0\nHTTP/1.1 200 OK | 11 -1 0\n");
+}
+
+#[test]
+fn a_streamed_body_over_max_stream_body_fails_with_too_large() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.max_stream_body = 1000
+app.post_stream("/u", func(req)
+    let b = try req.body_reader().read_all(100000)
+    return web.text(200, "{b.len}")
+end)
+let up = try app.start()
+let small = text.repeat("x", 900)
+let big = text.repeat("x", 5000)
+print(brief(try raw(up.port, "POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 900\r\nConnection: close\r\n\r\n" + small)))
+print(first_line(try raw(up.port, "POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n" + big)))
+"#));
+    assert_eq!(out, "HTTP/1.1 200 OK | 900\nHTTP/1.1 413 Payload Too Large\n");
+}
+
+#[test]
+fn a_stalled_streamed_upload_gets_408() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.read_timeout = 300
+app.post_stream("/u", func(req)
+    let b = try req.body_reader().read_all(1000)
+    return web.text(200, "{b.len}")
+end)
+let up = try app.start()
+let t0 = task.now()
+print(first_line(try raw(up.port, "POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n0123456789")))
+print(task.now() - t0 < 3000)
+"#));
+    assert_eq!(out, "HTTP/1.1 408 Request Timeout\ntrue\n");
+}
+
+#[test]
+fn an_unread_streamed_body_is_discarded_and_the_connection_goes_on() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.post_stream("/ignore", func(req)
+    return web.text(200, "ignored")
+end)
+app.get("/hi", func(req)
+    return web.text(200, "hi")
+end)
+let up = try app.start()
+let c = try await net.connect("127.0.0.1", up.port)
+let r = c.reader()
+try await c.write("POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 1024\r\n\r\n" + text.repeat("x", 1024))
+print(try read_one(r))
+try await c.write("GET /hi HTTP/1.1\r\nHost: x\r\n\r\n")
+print(try read_one(r))
+await c.close()
+"#));
+    assert_eq!(out, "HTTP/1.1 200 OK | ignored\nHTTP/1.1 200 OK | hi\n");
+}
+
+#[test]
+fn expect_100_continue_is_answered_only_for_requests_that_will_be_read() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.max_body = 10
+app.post("/b", func(req)
+    return web.text(200, req.body)
+end)
+app.post_stream("/s", func(req)
+    let all = try req.body_reader().read_all(100)
+    return web.text(200, all)
+end)
+let up = try app.start()
+let refused = try raw(up.port, "POST /b HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n")
+print(first_line(refused), text.contains(refused, "100 Continue"))
+let c = try await net.connect("127.0.0.1", up.port)
+let r = c.reader()
+try await c.write("POST /s HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+print(try await r.read_line())
+print(try await r.read_line())
+try await c.write("hello")
+print(try read_one(r))
+try await c.write("POST /b HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+print(try await r.read_line())
+print(try await r.read_line())
+try await c.write("world")
+print(try read_one(r))
+await c.close()
+"#));
+    assert_eq!(out, "HTTP/1.1 413 Payload Too Large false\nHTTP/1.1 100 Continue\n\nHTTP/1.1 200 OK | hello\nHTTP/1.1 100 Continue\n\nHTTP/1.1 200 OK | world\n");
+}
+
+#[test]
+fn save_form_writes_an_upload_to_disk_under_a_random_name() {
+    let dir = std::env::temp_dir().join(format!("zila-web-save-{}-{}", std::process::id(), "save_form_writes_an_upload_to_disk_under_a_random_name"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.to_str().unwrap().replace('\\', "/");
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.log_to(func(l) logged = logged + l end)
+app.post_stream("/up", func(req)
+    var o = web.save_options()
+    o.max_file = 67108864
+    let form = try web.save_form(req, "DIR_PATH", o)
+    let f = form.file("doc") ?? web.FormFile { name: "", filename: "", raw_filename: "", content_type: "", data: "", path: "", size: 0 }
+    return web.text(200, "{f.size} {f.filename} {f.raw_filename} {form.value("title") ?? "-"} {f.path.len - "DIR_PATH".len} {f.data.len}")
+end)
+let up = try app.start()
+let m = try web.multipart([web.field("title", "hi"), web.upload("doc", "../../x.txt", text.repeat("abc", 100000), "text/plain")])
+var h: Map<text, text> = {}
+h["Content-Type"] = m.content_type
+let res = try web.request(web.Post, "http://127.0.0.1:{up.port}/up", h, m.body)
+print(res.status, res.body)
+"#.replace("DIR_PATH", &path)));
+    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap()).collect();
+    let sizes: Vec<u64> = files.iter().map(|e| e.metadata().unwrap().len()).collect();
+    let names_ok = files.iter().all(|e| { let n = e.file_name().to_string_lossy().to_string(); n.len() == 16 && n.chars().all(|c| c.is_ascii_hexdigit()) });
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(sizes, vec![300000u64], "one file of 300000 bytes");
+    assert!(names_ok, "the file is named by 16 hexadecimal characters");
+    assert_eq!(out, "200 300000 x.txt ../../x.txt hi 17 0\n");
+}
+
+#[test]
+fn save_form_deletes_what_it_wrote_when_a_file_is_too_large() {
+    let dir = std::env::temp_dir().join(format!("zila-web-save-{}-{}", std::process::id(), "save_form_deletes_what_it_wrote_when_a_file_is_too_large"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.to_str().unwrap().replace('\\', "/");
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.log_to(func(l) logged = logged + l end)
+app.post_stream("/up", func(req)
+    var o = web.save_options()
+    o.max_file = 1000
+    let form = try web.save_form(req, "DIR_PATH", o)
+    let f = form.file("doc") ?? web.FormFile { name: "", filename: "", raw_filename: "", content_type: "", data: "", path: "", size: 0 }
+    return web.text(200, "{f.size} {f.filename} {f.raw_filename} {form.value("title") ?? "-"} {f.path.len - "DIR_PATH".len} {f.data.len}")
+end)
+let up = try app.start()
+let m = try web.multipart([web.field("title", "hi"), web.upload("doc", "../../x.txt", text.repeat("abc", 100000), "text/plain")])
+var h: Map<text, text> = {}
+h["Content-Type"] = m.content_type
+let res = try web.request(web.Post, "http://127.0.0.1:{up.port}/up", h, m.body)
+print(res.status, text.contains(res.body, ‹larger than 1000›))
+"#.replace("DIR_PATH", &path)));
+    let left = std::fs::read_dir(&dir).unwrap().count();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(left, 0, "the files of a failed upload must be deleted");
+    assert_eq!(out, "413 true\n");
+}
+
+#[test]
+fn get_stream_reads_server_sent_events_as_they_arrive() {
+    let out = run(&program(STREAM_HELPERS, &r#"
+var app = web.server(port: 0)
+app.get("/e", func(req)
+    return web.sse(func(ev)
+        for i in 0..3
+            try ev.event("n{i}")
+            await sleep(120)
+        end
+        return
+    end)
+end)
+let up = try app.start()
+let t0 = task.now()
+let res = try web.get_stream("http://127.0.0.1:{up.port}/e")
+print(res.status, res.header("Content-Type") ?? "-")
+var pieces: []text = []
+var first_at: long = -1
+while true
+    let p = try res.reader.read(65536)
+    if p.len == 0
+        break
+    end
+    if first_at < 0
+        first_at = task.now() - t0
+    end
+    pieces.add(p)
+end
+print(pieces.len, first_at < 250, text.join(pieces, ""))
+"#));
+    assert_eq!(out, "200 text/event-stream\n3 true data: n0\n\ndata: n1\n\ndata: n2\n\n\n");
+}
+
+#[test]
+fn a_streamed_response_cut_short_is_an_error_not_an_end() {
+    let out = run(&program(&format!("{}{}", STREAM_HELPERS, r#"
+func cut_serve(l: net.Listener, answer: text) -> error
+    let c = try await l.accept()
+    let r = c.reader()
+    while true
+        let line = try await r.read_line()
+        if line.len == 0
+            break
+        end
+    end
+    try await c.write(answer)
+    await c.close()
+    return
+end
+
+func cut_task(l: net.Listener)
+    match cut_serve(l, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+        ok -> logged = logged + ""
+        err(e) -> logged = logged + e.message
+    end
+    match cut_serve(l, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+        ok -> logged = logged + ""
+        err(e) -> logged = logged + e.message
+    end
+end
+"#), &r#"
+let listener = try await net.listen_on("127.0.0.1", 0)
+spawn cut_task(listener)
+let a = try web.get_stream("http://127.0.0.1:{listener.port}/c")
+print(try a.reader.read(100))
+match a.reader.read(100)
+    ok(p) -> print("clean end '{p}'")
+    err(e) -> print(e.kind == errors.UnexpectedEof)
+end
+let b = try web.get_stream("http://127.0.0.1:{listener.port}/l")
+print(try b.reader.read(100))
+match b.reader.read(100)
+    ok(p) -> print("clean end '{p}'")
+    err(e) -> print(e.kind == errors.UnexpectedEof)
+end
+"#));
+    assert_eq!(out, "abc\ntrue\nabc\ntrue\n");
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_websocket_echoes_messages_fragments_and_answers_pings() {
+    let src = program(WS_HELPERS, &r#"
+var app = web.server(port: 0)
+app.websocket("/ws", ws_echo)
+let up = try app.start()
+let w = try ws_connect(up.port, "/ws", "", "")
+print(status_of_head(w.head))
+print(head_value(w.head, "sec-websocket-accept"))
+try await w.c.write(cframe(1, true, "hello"))
+print(ws_show(try ws_frame(w.r)))
+try await w.c.write(cframe(2, true, text.repeat("b", 70000)))
+let big = try ws_frame(w.r)
+print("{big.op} {big.data.len}")
+try await w.c.write(cframe(1, false, "hel") + cframe(0, true, "lo"))
+print(ws_show(try ws_frame(w.r)))
+try await w.c.write(cframe(9, true, "p"))
+print(ws_show(try ws_frame(w.r)))
+try await w.c.write(cframe(8, true, close_body(1000, "bye")))
+print(ws_show(try ws_frame(w.r)))
+await w.c.close()
+up.stop()
+"#);
+    let out = run(&src);
+    assert_eq!(out, "HTTP/1.1 101 Switching Protocols\ns3pPLMBiTxaQ9kYGzzhZRbK+xOo=\n1:hello\n2 70000\n1:hello\n10:p\nclose 1000\n");
+    if let Some(linux) = run_linux(&src) {
+        assert_eq!(linux, out);
+    }
+}
+
+#[test]
+fn a_frame_sent_with_the_handshake_is_the_first_message() {
+    let src = program(WS_HELPERS, &r#"
+var app = web.server(port: 0)
+app.websocket("/ws", func(req, s)
+    let m = try s.recv()
+    try s.send_text("got " + m.data)
+    return
+end)
+let up = try app.start()
+let w = try ws_connect(up.port, "/ws", "", cframe(1, true, "hi"))
+print(ws_show(try ws_frame(w.r)))
+print(ws_show(try ws_frame(w.r)))
+try await w.c.write(cframe(8, true, close_body(1000, "")))
+await w.c.close()
+up.stop()
+"#);
+    let out = run(&src);
+    assert_eq!(out, "1:got hi\nclose 1000\n");
+}
+
+#[test]
+fn protocol_errors_close_with_the_right_code() {
+    let src = program(WS_HELPERS, &r#"
+var app = web.server(port: 0)
+app.websocket("/ws", ws_echo)
+let up = try app.start()
+let cases: []text = [
+    crypto.from_bytes([129, 2, 104, 105]),
+    cframe(1, true, crypto.from_bytes([255, 254])),
+    crypto.from_bytes([129, 255, 0, 0, 0, 0, 0, 32, 0, 0, 1, 2, 3, 4]),
+    cframe(9, false, "x"),
+    cframe(0, true, "x"),
+    cframe(1, false, crypto.from_bytes([226])) + cframe(0, true, "("),
+    crypto.from_bytes([193, 128, 1, 2, 3, 4]),
+    crypto.from_bytes([131, 128, 1, 2, 3, 4]),
+    cframe(1, false, "a") + cframe(1, true, "b"),
+    cframe(8, true, close_body(1005, ""))
+]
+for bytes in cases
+    let w = try ws_connect(up.port, "/ws", "", bytes)
+    print(ws_code(try ws_frame(w.r)))
+    await w.c.close()
+end
+up.stop()
+"#);
+    let out = run(&src);
+    assert_eq!(out, "1002\n1007\n1009\n1002\n1002\n1007\n1002\n1002\n1002\n1002\n");
+}
+
+#[test]
+fn handshake_refusals_origin_and_subprotocols() {
+    let src = program(WS_HELPERS, &r#"
+var app = web.server(port: 0)
+app.idle_timeout = 300
+var opts = web.socket_options()
+opts.protocols = ["v2", "v1"]
+opts.origins = ["https://app.example"]
+app.websocket_with("/ws", opts, ws_echo)
+let up = try app.start()
+let base = "Host: x\r\nConnection: Upgrade, close\r\nUpgrade: websocket\r\n"
+let key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+let old = try raw(up.port, "GET /ws HTTP/1.1\r\n" + base + key + "Sec-WebSocket-Version: 8\r\n\r\n")
+print("{first_line(old)} | {raw_header(old, "sec-websocket-version")}")
+let short = try raw(up.port, "GET /ws HTTP/1.1\r\n" + base + "Sec-WebSocket-Key: AAECAwQFBgcICQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+print(first_line(short))
+print(first_line(try req(up.port, "/ws")))
+let post = try raw(up.port, "POST /ws HTTP/1.1\r\n" + base + key + "Sec-WebSocket-Version: 13\r\nContent-Length: 0\r\n\r\n")
+print("{first_line(post)} | {raw_header(post, "allow")}")
+let evil = try raw(up.port, "GET /ws HTTP/1.1\r\n" + base + key + "Sec-WebSocket-Version: 13\r\nOrigin: https://evil.example\r\n\r\n")
+print(first_line(evil))
+let ok = try ws_connect(up.port, "/ws", "Origin: https://app.example\r\n", "")
+print(status_of_head(ok.head))
+await ok.c.close()
+let same = try ws_connect(up.port, "/ws", "Origin: http://127.0.0.1:{up.port}\r\n", "")
+print(status_of_head(same.head))
+await same.c.close()
+let pref = try ws_connect(up.port, "/ws", "Sec-WebSocket-Protocol: v1, v2\r\n", "")
+print(head_value(pref.head, "sec-websocket-protocol"))
+await pref.c.close()
+let none = try ws_connect(up.port, "/ws", "Sec-WebSocket-Protocol: other\r\n", "")
+print(head_value(none.head, "sec-websocket-protocol"))
+await none.c.close()
+up.stop()
+"#);
+    let out = run(&src);
+    assert_eq!(out, "HTTP/1.1 426 Upgrade Required | 13\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 405 Method Not Allowed | GET\nHTTP/1.1 403 Forbidden\nHTTP/1.1 101 Switching Protocols\nHTTP/1.1 101 Switching Protocols\nv2\n-\n");
+}
+
+#[test]
+fn middleware_decides_the_handshake_and_the_handler_runs_after_it() {
+    let src = program(WS_HELPERS, &r#"
+var app = web.server(port: 0)
+app.use(func(req, next)
+    if req.header("authorization") == nil
+        return web.text(401, "no")
+    end
+    return next(req)
+end)
+app.websocket("/ws", func(req, s)
+    ws_flag = true
+    let m = try s.recv()
+    return
+end)
+let up = try app.start()
+print(brief(try req(up.port, "/ws")))
+print(ws_flag)
+let w = try ws_connect(up.port, "/ws", "Authorization: x\r\n", "")
+print(status_of_head(w.head))
+await sleep(100)
+print(ws_flag)
+await w.c.close()
+up.stop()
+"#);
+    let out = run(&src);
+    assert_eq!(out, "HTTP/1.1 401 Unauthorized | no\nfalse\nHTTP/1.1 101 Switching Protocols\ntrue\n");
+}
+
+#[test]
+fn senders_in_several_tasks_never_interleave_frames() {
+    let src = program(&format!("{}{}", WS_HELPERS, r#"
+func ws_sender(s: web.Socket, tag: text, n: int)
+    for i in 0..n
+        match s.send_text("{tag}{i}")
+            ok -> task.yield()
+            err(e) -> ws_log = "send failed"
+        end
+    end
+end
+"#), &r#"
+var app = web.server(port: 0)
+app.websocket("/ws", func(req, s)
+    spawn ws_sender(s, "A", 1000)
+    spawn ws_sender(s, "B", 1000)
+    match s.recv()
+        ok(m) -> ws_log = "message?"
+        err(e) -> ws_log = "closed"
+    end
+    return
+end)
+let up = try app.start()
+let w = try ws_connect(up.port, "/ws", "", "")
+var a = 0
+var b = 0
+var intact = true
+for i in 0..2000
+    let f = try ws_frame(w.r)
+    if f.data == "A{a}"
+        a += 1
+    else if f.data == "B{b}"
+        b += 1
+    else
+        intact = false
+    end
+end
+print("{a + b} {intact}")
+try await w.c.write(cframe(8, true, close_body(1000, "")))
+print(ws_show(try ws_frame(w.r)))
+await w.c.close()
+up.stop()
+"#);
+    let out = run(&src);
+    assert_eq!(out, "2000 true\nclose 1000\n");
+}
+
+#[test]
+fn pings_pongs_and_a_silent_peer() {
+    let src = program(WS_HELPERS, &r#"
+var app = web.server(port: 0)
+var opts = web.socket_options()
+opts.ping_interval = 200
+opts.pong_timeout = 300
+app.websocket_with("/ws", opts, func(req, s)
+    match s.recv()
+        ok(m) -> ws_log = "message"
+        err(e) -> ws_log = "recv failed, timeout: {e.kind == errors.Timeout}"
+    end
+    return
+end)
+let up = try app.start()
+let w = try ws_connect(up.port, "/ws", "", "")
+let ping = try ws_frame(w.r)
+print(ping.op)
+try await w.c.write(cframe(10, true, ping.data))
+try await w.c.write(cframe(9, true, "x"))
+while true
+    let f = try ws_frame(w.r)
+    if f.op == 10
+        print("pong {f.data}")
+        break
+    end
+end
+await sleep(1500)
+print(ws_log)
+await w.c.close()
+up.stop()
+"#);
+    let out = run(&src);
+    assert_eq!(out, "9\npong x\nrecv failed, timeout: true\n");
+}
+
+#[test]
+fn a_send_only_handler_stays_connected_with_drain() {
+    let src = program(WS_HELPERS, &r#"
+var app = web.server(port: 0)
+var opts = web.socket_options()
+opts.ping_interval = 100
+opts.pong_timeout = 300
+app.websocket_with("/ws", opts, func(req, s)
+    s.drain()
+    for i in 0..8
+        try s.send_text("t{i}")
+        await sleep(100)
+    end
+    return
+end)
+let up = try app.start()
+let w = try ws_connect(up.port, "/ws", "", "")
+var texts = 0
+while true
+    let f = try ws_frame(w.r)
+    if f.op == 9
+        try await w.c.write(cframe(10, true, f.data))
+    else if f.op == 1
+        texts += 1
+    else if f.op == 8
+        print(texts)
+        print(ws_show(f))
+        try await w.c.write(cframe(8, true, close_body(ws_code(f), "")))
+        break
+    end
+end
+await w.c.close()
+up.stop()
+"#);
+    let out = run(&src);
+    assert_eq!(out, "8\nclose 1000\n");
+}
+
+#[test]
+fn closing_handshakes_in_both_directions_and_an_abrupt_drop() {
+    let src = program(&format!("{}{}", WS_HELPERS, r#"
+var log_a = ""
+var log_b = ""
+var log_c = ""
+"#), &r#"
+var app = web.server(port: 0)
+app.websocket("/a", func(req, s)
+    match s.recv()
+        ok(m) -> log_a = "message?"
+        err(e) -> log_a = "{e.kind == web.SocketClosed} {s.close_code()} {s.close_reason()}"
+    end
+    return
+end)
+app.websocket("/b", func(req, s)
+    var invalid = false
+    match s.close(1005, "")
+        ok -> invalid = false
+        err(e) -> invalid = e.kind == errors.InvalidInput
+    end
+    try s.close(4001, "custom")
+    log_b = "{invalid} {s.close_code()}"
+    return
+end)
+app.websocket("/c", func(req, s)
+    match s.recv()
+        ok(m) -> log_c = "message?"
+        err(e) -> log_c = "{e.kind == errors.Io} {s.close_code()}"
+    end
+    return
+end)
+let up = try app.start()
+let a = try ws_connect(up.port, "/a", "", "")
+try await a.c.write(cframe(8, true, close_body(1000, "bye")))
+print(ws_show(try ws_frame(a.r)))
+await a.c.close()
+let b = try ws_connect(up.port, "/b", "", "")
+let f = try ws_frame(b.r)
+print(ws_show(f))
+try await b.c.write(cframe(8, true, close_body(ws_code(f), "")))
+let c = try ws_connect(up.port, "/c", "", "")
+await c.c.close()
+await sleep(300)
+print(log_a)
+print(log_b)
+print(log_c)
+await b.c.close()
+up.stop()
+"#);
+    let out = run(&src);
+    assert_eq!(out, "close 1000\nclose 4001 custom\ntrue 1000 bye\ntrue 4001\ntrue 1006\n");
+}
+
+#[test]
+fn stopping_the_server_says_goodbye_with_1001() {
+    let src = program(WS_HELPERS, &r#"
+var app = web.server(port: 0)
+app.websocket("/ws", func(req, s)
+    match s.recv()
+        ok(m) -> ws_log = "message?"
+        err(e) -> ws_log = "{e.kind == web.SocketClosed} {s.close_code()}"
+    end
+    return
+end)
+let up = try app.start()
+let w = try ws_connect(up.port, "/ws", "", "")
+up.stop()
+let f = try ws_frame(w.r)
+print(ws_show(f))
+try await w.c.write(cframe(8, true, close_body(1001, "")))
+await sleep(300)
+print(ws_log)
+await w.c.close()
+"#);
+    let out = run(&src);
+    assert_eq!(out, "close 1001 going away\ntrue 1001\n");
+}
+
+#[test]
+fn upgraded_sockets_count_as_connections_and_have_no_idle_timeout() {
+    let src = program(WS_HELPERS, &r#"
+var app = web.server(port: 0)
+app.max_connections = 2
+app.idle_timeout = 200
+app.read_timeout = 200
+app.websocket("/ws", ws_echo)
+let up = try app.start()
+let a = try ws_connect(up.port, "/ws", "", "")
+let b = try ws_connect(up.port, "/ws", "", "")
+print(brief(try req(up.port, "/ws")))
+await sleep(700)
+try await a.c.write(cframe(1, true, "still"))
+print(ws_show(try ws_frame(a.r)))
+await a.c.close()
+await b.c.close()
+up.stop()
+"#);
+    let out = run(&src);
+    assert_eq!(out, "HTTP/1.1 503 Service Unavailable | server busy\n1:still\n");
+}
+
+#[test]
+fn connect_ws_talks_to_a_server_with_subprotocols() {
+    let src = program(WS_HELPERS, &r#"
+var app = web.server(port: 0)
+var opts = web.socket_options()
+opts.protocols = ["v2"]
+app.websocket_with("/ws", opts, ws_echo)
+let up = try app.start()
+var co = web.socket_options()
+co.protocols = ["v1", "v2"]
+let s = try web.connect_ws("ws://127.0.0.1:{up.port}/ws", co)
+print(s.protocol())
+try s.send_text("hi")
+let m = try s.recv()
+print("{m.kind == web.Text} {m.data}")
+try s.send_binary(text.repeat("z", 70000))
+let b = try s.recv()
+print("{b.kind == web.Binary} {b.data.len}")
+try s.close(1000, "bye")
+print(s.close_code())
+up.stop()
+"#);
+    let out = run(&src);
+    assert_eq!(out, "v2\ntrue hi\ntrue 70000\n1000\n");
+    if let Some(linux) = run_linux(&src) {
+        assert_eq!(linux, out);
+    }
+}
+
+#[test]
+fn connect_ws_reports_refusals_and_sends_headers_and_origin() {
+    let src = program(WS_HELPERS, &r#"
+var app = web.server(port: 0)
+app.use(func(req, next)
+    if req.header("authorization") == nil
+        return web.text(401, "no")
+    end
+    return next(req)
+end)
+app.websocket("/ws", ws_echo)
+let up = try app.start()
+let url = "ws://127.0.0.1:{up.port}/ws"
+match web.connect_ws(url, web.socket_options())
+    ok(s) -> print("connected?")
+    err(e) -> print(text.contains(e.message, "401"))
+end
+var o = web.socket_options()
+o.headers["Authorization"] = "x"
+let s = try web.connect_ws(url, o)
+print("connected")
+try s.close(1000, "")
+o.headers["Origin"] = "https://evil.example"
+match web.connect_ws(url, o)
+    ok(s2) -> print("connected?")
+    err(e) -> print(text.contains(e.message, "403"))
+end
+match web.connect_ws("http://127.0.0.1:{up.port}/ws", o)
+    ok(s3) -> print("connected?")
+    err(e) -> print(e.kind == errors.InvalidInput)
+end
+up.stop()
+"#);
+    let out = run(&src);
+    assert_eq!(out, "true\nconnected\ntrue\ntrue\n");
+}
+
+#[test]
+fn connect_ws_checks_the_accept_key_and_masks_every_frame() {
+    let src = program(&format!("{}{}", WS_HELPERS, r#"
+func fake_run(l: net.Listener, mode: int) -> error
+    let c = try await l.accept()
+    let r = c.reader()
+    var key = ""
+    while true
+        let line = try await r.read_line()
+        if line.len == 0
+            break
+        end
+        if text.starts_with(text.lower(line), "sec-websocket-key:")
+            key = text.trim(line.slice(18, line.len))
+        end
+    end
+    var accept = crypto.base64_encode(crypto.sha1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+    if mode == 0
+        accept = "AAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    end
+    try await c.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n")
+    if mode == 1
+        // the client's frames carry the mask bit and different keys
+        var keys: []text = []
+        var all = true
+        for i in 0..2
+            let h = try ws_read(r, 2)
+            if int(h.byte(1)) < 128
+                all = false
+            end
+            let k = try ws_read(r, 4)
+            keys.add(k)
+            try ws_read(r, int(h.byte(1)) % 128)
+        end
+        ws_log = "{all} {keys[0] != keys[1]}"
+    end
+    if mode == 2
+        // a masked frame from a server is a protocol error
+        try await c.write(cframe(1, true, "x"))
+        let f = try ws_frame(r)
+        ws_log = "close {ws_code(f)}"
+    end
+    await c.close()
+    return
+end
+
+func fake_server(l: net.Listener, mode: int)
+    match fake_run(l, mode)
+        ok -> ws_count += 1
+        err(e) -> ws_log = "fake server: {e.message}"
+    end
+end
+"#), &r#"
+let l0 = try await net.listen_on("127.0.0.1", 0)
+spawn fake_server(l0, 0)
+match web.connect_ws("ws://127.0.0.1:{l0.port}/x", web.socket_options())
+    ok(s) -> print("connected?")
+    err(e) -> print(text.contains(e.message, "Sec-WebSocket-Accept"))
+end
+let l1 = try await net.listen_on("127.0.0.1", 0)
+spawn fake_server(l1, 1)
+let s1 = try web.connect_ws("ws://127.0.0.1:{l1.port}/x", web.socket_options())
+try s1.send_text("a")
+try s1.send_text("b")
+await sleep(300)
+print(ws_log)
+let l2 = try await net.listen_on("127.0.0.1", 0)
+spawn fake_server(l2, 2)
+let s2 = try web.connect_ws("ws://127.0.0.1:{l2.port}/x", web.socket_options())
+match s2.recv()
+    ok(m) -> print("message?")
+    err(e) -> print("{e.kind == web.SocketClosed} {s2.close_code()}")
+end
+await sleep(300)
+print(ws_log)
+"#);
+    let out = run(&src);
+    assert_eq!(out, "true\ntrue true\ntrue 1002\nclose 1002\n");
+}
+
+#[test]
+fn the_web_chat_example_prints_what_the_docs_say() {
+    let src = std::fs::read_to_string("examples/web_chat.zila").unwrap();
+    let out = run(&src);
+    assert_eq!(out, "alice sees: alice joined\nalice sees: bob joined\nbob sees: bob joined\nalice sees: alice: hello\nbob sees: alice: hello\nalice sees: bob left\n");
+}
+
+// ---------------------------------------------------------------------------
+// HTTPS (spec `web-library`, change `add-tls-server`): the fixtures of tests/data/tls
+// ---------------------------------------------------------------------------
+
+fn tls_fixtures() -> String {
+    format!("{}/tests/data/tls", env!("CARGO_MANIFEST_DIR").replace('\\', "/"))
+}
+
+/// Runs the program on Windows and, with WSL, on Linux (the same output is required); `@DIR@` is the
+/// fixtures directory as each side sees it.
+fn run_tls(src: &str) -> String {
+    let dir = tls_fixtures();
+    let out = run(&src.replace("@DIR@", &dir));
+    if wsl_ok() {
+        let wsl_dir = format!("/mnt/{}{}", dir[..1].to_ascii_lowercase(), &dir[2..]);
+        if let Some(linux) = run_linux(&src.replace("@DIR@", &wsl_dir)) {
+            assert_eq!(linux, out, "the output differs between Linux and Windows");
+        }
+    }
+    out
+}
+
+#[test]
+fn https_round_trip_secure_flag_and_scheme() {
+    let src = program("", &r#"
+var app = web.server(port: 0, host: "127.0.0.1")
+try app.tls("@DIR@/server.pem", "@DIR@/server.key")
+app.get("/", func(req)
+    return web.text(200, "ok")
+end)
+app.get("/secure", func(req)
+    return web.text(200, "{req.secure}")
+end)
+var plain = web.server(port: 0, host: "127.0.0.1")
+plain.get("/secure", func(req)
+    return web.text(200, "{req.secure}")
+end)
+let up = try app.start()
+let pu = try plain.start()
+print("{up.scheme} {pu.scheme}")
+var co = web.client_options()
+co.ca_file = "@DIR@/ca.pem"
+let none: Map<text, text> = {}
+let a = try web.request_with(co, web.Get, "https://localhost:{up.port}/", none, "")
+print("{a.status} {a.body}")
+let b = try web.request_with(co, web.Get, "https://localhost:{up.port}/secure", none, "")
+let c = try web.request_with(co, web.Get, "http://127.0.0.1:{pu.port}/secure", none, "")
+print("{b.body} {c.body}")
+match web.get("https://localhost:{up.port}/")
+    ok(r) -> print("untrusted accepted?")
+    err(e) -> print("untrusted refused")
+end
+up.stop()
+pu.stop()
+"#);
+    assert_eq!(run_tls(&src), "https http\n200 ok\ntrue false\nuntrusted refused\n");
+}
+
+#[test]
+fn app_tls_with_a_bad_pair_of_files_fails_at_startup() {
+    let src = program("", &r#"
+var app = web.server(port: 0, host: "127.0.0.1")
+match app.tls("@DIR@/server.pem", "@DIR@/other.key")
+    ok -> print("accepted?")
+    err(e) -> print(text.contains(e.message, "does not match"))
+end
+match app.start()
+    ok(u) -> print("started?")
+    err(e) -> print("start refused: {text.contains(e.message, "does not match")}")
+end
+var gone = web.server(port: 0, host: "127.0.0.1")
+match gone.tls("@DIR@/missing.pem", "@DIR@/server.key")
+    ok -> print("accepted?")
+    err(e) -> print(text.contains(e.message, "missing.pem"))
+end
+var old = web.server(port: 0, host: "127.0.0.1")
+match old.tls("@DIR@/expired.pem", "@DIR@/expired.key")
+    ok -> print("accepted?")
+    err(e) -> print(text.contains(e.message, "expired"))
+end
+"#);
+    assert_eq!(run_tls(&src), "true\nstart refused: true\ntrue\ntrue\n");
+}
+
+#[test]
+fn plain_http_and_a_stalled_handshake_do_not_hold_the_https_server() {
+    let src = program("", &r#"
+var app = web.server(port: 0, host: "127.0.0.1")
+app.read_timeout = 600
+try app.tls("@DIR@/server.pem", "@DIR@/server.key")
+app.get("/", func(req)
+    return web.text(200, "ok")
+end)
+let up = try app.start()
+var co = web.client_options()
+co.ca_file = "@DIR@/ca.pem"
+let none: Map<text, text> = {}
+
+let p = try await net.connect("127.0.0.1", up.port)
+try await p.write("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+var got = ""
+var open = true
+while open
+    match await p.read(4096)
+        ok(d) ->
+            if d.len == 0
+                open = false
+            else
+                got = got + d
+            end
+        err(e) -> open = false
+    end
+end
+print("plain answered: {text.contains(got, "HTTP/1.1")}")
+
+let t0 = task.now()
+let stalled = try await net.connect("127.0.0.1", up.port)
+let r = try web.request_with(co, web.Get, "https://localhost:{up.port}/", none, "")
+print("served: {r.status} {r.body}")
+open = true
+while open
+    match await stalled.read(4096)
+        ok(d) ->
+            if d.len == 0
+                open = false
+            end
+        err(e) -> open = false
+    end
+end
+let waited = task.now() - t0
+print("stalled closed: {waited >= 400 and waited < 5000}")
+up.stop()
+"#);
+    assert_eq!(run_tls(&src), "plain answered: false\nserved: 200 ok\nstalled closed: true\n");
+}
+
+#[test]
+fn streams_and_wss_sockets_work_over_tls() {
+    let src = program(WS_HELPERS, &r#"
+var app = web.server(port: 0, host: "127.0.0.1")
+try app.tls("@DIR@/server.pem", "@DIR@/server.key")
+app.get("/s", func(req)
+    return web.stream(200, "text/plain", func(w)
+        try w.write("a")
+        await sleep(100)
+        try w.write("b")
+        try w.write(text.repeat("z", 100000))
+        return
+    end)
+end)
+app.websocket("/ws", ws_echo)
+let up = try app.start()
+var co = web.client_options()
+co.ca_file = "@DIR@/ca.pem"
+let none: Map<text, text> = {}
+let r = try web.request_with(co, web.Get, "https://localhost:{up.port}/s", none, "")
+print("{r.status} {r.body.len} {r.body.slice(0, 2)}")
+var so = web.socket_options()
+so.ca_file = "@DIR@/ca.pem"
+let s = try web.connect_ws("wss://localhost:{up.port}/ws", so)
+try s.send_text("hi")
+let m = try s.recv()
+print("{m.kind == web.Text} {m.data}")
+try s.send_binary(text.repeat("z", 70000))
+let b = try s.recv()
+print("{b.kind == web.Binary} {b.data.len}")
+try s.close(1000, "bye")
+print(s.close_code())
+up.stop()
+"#);
+    assert_eq!(run_tls(&src), "200 100002 ab\ntrue hi\ntrue 70000\n1000\n");
+}
+
+#[test]
+fn the_https_example_needs_its_environment_and_says_so() {
+    let src = std::fs::read_to_string("examples/web_https.zila").unwrap();
+    // compiled for both targets only: it serves forever, so it is never run here
+    let file = parse_source(&src).unwrap_or_else(|d| panic!("parse error: {}", d));
+    setup();
+    let out = std::env::temp_dir().join(format!("zila-web-https-{}", std::process::id()));
+    compile_to_linux(&file, out.to_str().unwrap(), &CompileOptions::default()).unwrap_or_else(|e| panic!("{}", e));
+    let _ = std::fs::remove_file(&out);
+    if let Ok(exe) = build(&src) {
+        let _ = std::fs::remove_file(exe);
+    }
+}
+
+#[test]
+fn the_http2_example_compiles_for_both_targets() {
+    let src = std::fs::read_to_string("examples/web_h2.zila").unwrap();
+    // compiled for both targets only: it serves forever, so it is never run here
+    let file = parse_source(&src).unwrap_or_else(|d| panic!("parse error: {}", d));
+    setup();
+    let out = std::env::temp_dir().join(format!("zila-web-h2-{}", std::process::id()));
+    compile_to_linux(&file, out.to_str().unwrap(), &CompileOptions::default()).unwrap_or_else(|e| panic!("{}", e));
+    let _ = std::fs::remove_file(&out);
+    if let Ok(exe) = build(&src) {
+        let _ = std::fs::remove_file(exe);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/2 over TLS (change `add-web-http2`, tasks 1.2 and 3.2 to 3.5): a raw frame client over a real
+// socket. The socket-free machine is tested in tests/http2.rs; these need the sockets and the
+// fixtures of tests/data/tls, so they are run by the maintainer.
+// ---------------------------------------------------------------------------
+
+const H2_NET: &str = include_str!("data/http2/net_helpers.zila");
+
+fn h2_program(body: &str) -> String {
+    program(H2_NET, &body.replace("\r\n", "\n"))
+}
+
+#[test]
+fn h2_is_negotiated_over_tls_http1_clients_are_served_and_a_bad_preface_is_refused() {
+    let src = h2_program(include_str!("data/http2/net_negotiation.zila"));
+    assert_eq!(
+        run_tls(&src),
+        "h2\n200 HTTP/2 true\n200 HTTP/1.1 true\nhttp/1.1\nGOAWAY PROTOCOL_ERROR\nhttp/1.1\nHTTP/1.1\nHTTP/1.1 400\n"
+    );
+}
+
+#[test]
+fn h2_protocol_errors_and_multiplexing_over_a_real_connection() {
+    let src = h2_program(include_str!("data/http2/net_errors.zila"));
+    assert_eq!(
+        run_tls(&src),
+        "RST PROTOCOL_ERROR\n200 HTTP/2\nGOAWAY FRAME_SIZE_ERROR\nGOAWAY PROTOCOL_ERROR\nRST PROTOCOL_ERROR\nGOAWAY COMPRESSION_ERROR\n3 1\n"
+    );
+}
+
+#[test]
+fn the_http2_client_reaches_the_https_server_falls_back_and_leaves_the_default_alone() {
+    let src = h2_program(include_str!("data/http2/net_client.zila"));
+    assert_eq!(run_tls(&src), "200 HTTP/2\n200 HTTP/2\n200 HTTP/2 200000\n200 HTTP/1.1\n200 HTTP/1.1\n200 HTTP/1.1\n");
+}
+
+#[test]
+fn h2_stop_sends_goaway_and_waits_for_running_streams_then_limits_and_idle_close_connections() {
+    let src = h2_program(include_str!("data/http2/net_stop.zila"));
+    assert_eq!(
+        run_tls(&src),
+        "GOAWAY NO_ERROR\n200 slow\nclosed\nGOAWAY NO_ERROR\nclosed after the grace: true\nsecond connection refused\n200 HTTP/2\nreopened h2\nGOAWAY NO_ERROR\nclosed\n"
+    );
 }

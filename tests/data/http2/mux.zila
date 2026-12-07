@@ -1,0 +1,64 @@
+func count_status(lines: []text, status: text) -> int
+    var n = 0
+    for l in lines
+        if text.starts_with(l, "HEADERS") and text.contains(l, ":status={status}")
+            n += 1
+        end
+    end
+    return n
+end
+
+func main()
+    let app = echo_server()
+    // out of order: the fast request is answered while the slow one still runs
+    var c = fresh(app)
+    put(c, rget(c, 1, "/slow/300"))
+    put(c, rget(c, 3, "/users/7"))
+    show("first 100 ms", c)
+    await sleep(350)
+    show("later", c)
+
+    // a hundred concurrent streams of 100 ms each
+    c = fresh(app)
+    var all = ""
+    for i in 0..100
+        all = all + rget(c, long(1 + 2 * i), "/slow/100")
+    end
+    let t0 = task.now()
+    put(c, all)
+    await sleep(500)
+    let lines = collect(c)
+    print("answered {count_status(lines, "200")} of 100, in time: {task.now() - t0 < 2000}")
+
+    // the limit: the 4th concurrent stream is refused, the others complete, the slot comes back
+    var tight = echo_server()
+    tight.max_streams = 3
+    c = fresh(tight)
+    for i in 0..4
+        put(c, rget(c, long(1 + 2 * i), "/slow/150"))
+    end
+    show("over the limit", c)
+    await sleep(250)
+    let done = collect(c)
+    print("completed {count_status(done, "200")}")
+    put(c, rget(c, 9, "/users/1"))
+    show("after the slots came back", c)
+
+    // a reset stream keeps its slot until its handler has ended
+    var two = echo_server()
+    two.max_streams = 2
+    c = fresh(two)
+    put(c, rget(c, 1, "/slow/200"))
+    put(c, h2_build_rst_stream(1, 8))
+    put(c, rget(c, 3, "/slow/200"))
+    put(c, rget(c, 5, "/slow/200"))
+    show("reset and reopen", c)
+    await sleep(300)
+    put(c, rget(c, 7, "/users/1"))
+    show("handlers ended", c)
+
+    // settings: the limit is advertised
+    c = connect(tight)
+    settle()
+    show("advertised", c)
+end

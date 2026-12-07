@@ -1,0 +1,20 @@
+server: SETTINGS 3=100 4=1048576 6=16384
+server: WINDOW_UPDATE 0 16711681
+hello: SETTINGS-ACK
+users: HEADERS 1 :status=200 content-type=text/plain; charset=utf-8 content-length=4
+users: DATA 1 4 '42 1' end
+version: HEADERS 3 :status=200 content-type=text/plain; charset=utf-8 content-length=21
+version: DATA 3 21 'HTTP/2 true localhost' end
+cookies joined: HEADERS 5 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+cookies joined: DATA 5 3 '1 2' end
+set-cookie: HEADERS 7 :status=200 content-type=text/plain; charset=utf-8 set-cookie=one=1; Path=/; HttpOnly; SameSite=Lax set-cookie=two=2; Path=/; HttpOnly; SameSite=Lax content-length=2
+set-cookie: DATA 7 2 'ok' end
+connection: HEADERS 9 :status=200 content-type=text/plain; charset=utf-8 x-mixed-case=yes content-length=1
+connection: DATA 9 1 'x' end
+authority mismatch: HEADERS 11 :status=400 content-type=text/plain; charset=utf-8 content-length=39
+authority mismatch: DATA 11 39 'the host header and :authority disagree' end
+head: HEADERS 13 :status=200 content-type=text/plain; charset=utf-8 content-length=3 end
+not found: HEADERS 15 :status=404 content-type=application/json content-length=21
+not found: DATA 15 21 '{"error":"not found"}' end
+ping: PING-ACK
+closed true

@@ -340,7 +340,7 @@ end
         }
     }
     assert_eq!(hits.len(), 1, "{:?}", hits);
-    assert!(hits[0].contains("\"json\" => Some(include_str!(\"../packages/json/json.zila\"))"), "{:?}", hits);
+    assert!(hits[0].contains("\"json\" => &[sf!(\"packages/json/json.zila\")]"), "{:?}", hits);
 }
 
 #[test]

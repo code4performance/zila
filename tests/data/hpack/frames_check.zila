@@ -1,0 +1,358 @@
+package main
+
+use web
+use crypto
+use text
+
+var fails = 0
+var checks = 0
+
+func check(name: text, ok: bool)
+    checks += 1
+    if not ok
+        fails += 1
+        print("FAIL {name}")
+    end
+end
+
+func all_bytes() -> text
+    var b: []long = []
+    for i in 0..256
+        b.add(long(i))
+    end
+    return crypto.from_bytes(b)
+end
+
+func zeros(n: int) -> text
+    var b: []long = []
+    for i in 0..n
+        b.add(0)
+    end
+    return crypto.from_bytes(b)
+end
+
+func hexs(s: text) -> text
+    return crypto.hex(s)
+end
+
+func unhex(h: text) -> text
+    match crypto.unhex(h)
+        ok(b) -> return b
+        err(e) -> abort("bad hex")
+    end
+end
+
+func blank_frame() -> web.H2Frame
+    match web.h2_decode(8, 0, 1, unhex("00000001"))
+        ok(f) -> return f
+        err(e) -> abort("blank")
+    end
+end
+
+// parses one whole frame; aborts the test with a message otherwise
+func parse1(label: text, bytes: text) -> web.H2Frame
+    match web.h2_parse_frame(bytes, 0, 16384)
+        ok(p) ->
+            check("{label} ready", p.ready)
+            check("{label} used all", p.used == bytes.len)
+            return p.frame
+        err(e) ->
+            check("{label} parse: {e.message}", false)
+            return blank_frame()
+    end
+end
+
+// the error of parsing `bytes`, or nil
+func parse_err(bytes: text, max: long) -> error?
+    match web.h2_parse_frame(bytes, 0, max)
+        ok(p) -> return nil
+        err(e) -> return e
+    end
+end
+
+func expect_err(label: text, bytes: text, code: long, stream: bool)
+    match web.h2_parse_frame(bytes, 0, 16384)
+        ok(p) -> check("{label}: expected an error", false)
+        err(e) ->
+            check("{label}: code {web.h2_code_name(web.h2_err_code(e))}", web.h2_err_code(e) == code)
+            check("{label}: scope", web.h2_err_is_stream(e) == stream)
+    end
+end
+
+func test_data()
+    let f = parse1("data", web.h2_build_data(5, "hello", true))
+    check("data fields", f.kind == 0 and f.stream == 5 and f.data == "hello" and f.end_stream and f.pad == 0 and f.length == 5)
+    let g = parse1("data open", web.h2_build_data(7, "", false))
+    check("empty data", g.data == "" and not g.end_stream)
+    let bin = all_bytes()
+    let h = parse1("data binary", web.h2_build_data(9, bin, false))
+    check("binary payload intact", hexs(h.data) == hexs(bin) and h.data.len == 256)
+    for pad in [0, 1, 10, 255]
+        let p = parse1("data pad {pad}", web.h2_build_data(3, "abc", true, pad))
+        check("padded data {pad}", p.data == "abc" and p.pad == pad + 1 and p.length == 3 + 1 + pad and p.end_stream)
+    end
+    // wire form of a padded DATA: length 6, type 0, flags 0x9, stream 3, pad length 2, 'abc'... check bytes
+    check("data padded wire", hexs(web.h2_build_data(3, "abc", true, 2)) == "000006" + "00" + "09" + "00000003" + "02" + "616263" + "0000")
+    check("data wire", hexs(web.h2_build_data(1, "ab", true)) == "000002000100000001" + "6162")
+    // pad length not smaller than the payload
+    let bad = web.h2_build_frame(0, 8, 1, unhex("05" + "6162"))
+    expect_err("data pad too long", bad, 1, false)
+    expect_err("data pad equal to the payload length", web.h2_build_frame(0, 8, 1, unhex("03" + "6162")), 1, false)
+    let all_pad = parse1("data all padding", web.h2_build_frame(0, 8, 1, unhex("02" + "6162")))
+    check("data that is all padding", all_pad.data == "" and all_pad.pad == 3)
+    expect_err("padded data with no payload", web.h2_build_frame(0, 8, 1, ""), 6, false)
+    expect_err("data on stream 0", web.h2_build_frame(0, 0, 0, "a"), 1, false)
+end
+
+func test_headers()
+    let f = parse1("headers", web.h2_build_headers(1, unhex("828684"), true, true))
+    check("headers fields", f.kind == 1 and f.stream == 1 and hexs(f.data) == "828684" and f.end_stream and f.end_headers and not f.has_priority)
+    let g = parse1("headers open", web.h2_build_headers(3, "x", false, false))
+    check("headers flags", not g.end_stream and not g.end_headers)
+    let p = parse1("headers priority", web.h2_build_headers(5, unhex("82"), false, true, -1, 3, true, 256))
+    check("priority fields", p.has_priority and p.dep == 3 and p.exclusive and p.weight == 256 and hexs(p.data) == "82")
+    let q = parse1("headers priority+pad", web.h2_build_headers(5, unhex("8284"), true, true, 7, 1, false, 1))
+    check("priority and padding", q.has_priority and q.dep == 1 and not q.exclusive and q.weight == 1 and hexs(q.data) == "8284" and q.pad == 8)
+    let r = parse1("headers pad", web.h2_build_headers(5, unhex("8284"), false, true, 0))
+    check("padding only", r.pad == 1 and hexs(r.data) == "8284")
+    expect_err("headers on stream 0", web.h2_build_frame(1, 4, 0, "x"), 1, false)
+    expect_err("headers pad too long", web.h2_build_frame(1, 12, 1, unhex("09" + "82")), 1, false)
+    expect_err("headers priority cut", web.h2_build_frame(1, 36, 1, unhex("00000001")), 6, false)
+    // a HEADERS that depends on itself is parsed (its block must still be decoded) and flagged
+    let selfdep = parse1("headers depends on itself", web.h2_build_headers(5, "x", false, true, -1, 5, false, 16))
+    check("headers depends on itself", selfdep.bad_priority and selfdep.data == "x" and not p.bad_priority)
+    // a cut fragment is fine: it is a header block fragment
+    let e = parse1("headers empty block", web.h2_build_headers(1, "", true, true))
+    check("empty block", e.data == "")
+end
+
+func test_priority_rst()
+    let f = parse1("priority", web.h2_build_priority(7, 5, true, 200))
+    check("priority", f.kind == 2 and f.stream == 7 and f.dep == 5 and f.exclusive and f.weight == 200 and f.has_priority)
+    expect_err("priority stream 0", web.h2_build_priority(0, 5, false, 1), 1, false)
+    expect_err("priority self", web.h2_build_priority(7, 7, false, 1), 1, true)
+    expect_err("priority length", web.h2_build_frame(2, 0, 7, unhex("00000005")), 6, true)
+end
+
+func test_rst_window()
+    let f = parse1("rst", web.h2_build_rst_stream(9, 8))
+    check("rst", f.kind == 3 and f.stream == 9 and f.code == 8)
+    let big = parse1("rst big code", web.h2_build_rst_stream(9, 4294967295))
+    check("rst code is 32 bit", big.code == 4294967295)
+    expect_err("rst stream 0", web.h2_build_rst_stream(0, 1), 1, false)
+    expect_err("rst length 3", web.h2_build_frame(3, 0, 1, unhex("000000")), 6, false)
+    expect_err("rst length 5", web.h2_build_frame(3, 0, 1, unhex("0000000000")), 6, false)
+    let w = parse1("window", web.h2_build_window_update(3, 65535))
+    check("window", w.kind == 8 and w.stream == 3 and w.increment == 65535)
+    let w0 = parse1("window conn", web.h2_build_window_update(0, 2147483647))
+    check("window max", w0.increment == 2147483647 and w0.stream == 0)
+    expect_err("window 0 on a stream", web.h2_build_window_update(3, 0), 1, true)
+    expect_err("window 0 on the connection", web.h2_build_window_update(0, 0), 1, false)
+    expect_err("window length", web.h2_build_frame(8, 0, 1, unhex("000001")), 6, false)
+    // the reserved bit of the increment is ignored
+    let r = parse1("window reserved bit", web.h2_build_frame(8, 0, 1, unhex("80000010")))
+    check("reserved bit", r.increment == 16)
+end
+
+func test_settings()
+    let list: []web.H2Setting = [web.H2Setting { id: 1, value: 4096 }, web.H2Setting { id: 3, value: 100 }, web.H2Setting { id: 4, value: 1048576 }, web.H2Setting { id: 5, value: 16384 }, web.H2Setting { id: 2, value: 0 }]
+    let f = parse1("settings", web.h2_build_settings(list))
+    check("settings count", f.kind == 4 and not f.ack and f.settings.len == 5)
+    check("settings values", f.settings[0].value == 4096 and f.settings[2].id == 4 and f.settings[2].value == 1048576)
+    var s = web.h2_settings_default()
+    check("defaults", s.header_table_size == 4096 and s.initial_window_size == 65535 and s.max_frame_size == 16384 and s.enable_push == 1)
+    web.h2_settings_apply(ref s, f.settings)
+    check("applied", s.max_concurrent_streams == 100 and s.initial_window_size == 1048576 and s.enable_push == 0)
+    let a = parse1("ack", web.h2_build_settings_ack())
+    check("ack", a.ack and a.settings.len == 0)
+    let e = parse1("empty settings", web.h2_build_settings([]))
+    check("empty settings", not e.ack and e.settings.len == 0)
+    // unknown identifiers are ignored but parsed
+    let u = parse1("unknown setting", web.h2_build_settings([web.H2Setting { id: 99, value: 5 }, web.H2Setting { id: 8, value: 1 }]))
+    check("unknown setting", u.settings.len == 2)
+    // invalid
+    expect_err("push 2", web.h2_build_settings([web.H2Setting { id: 2, value: 2 }]), 1, false)
+    expect_err("window 2^31", web.h2_build_settings([web.H2Setting { id: 4, value: 2147483648 }]), 3, false)
+    let ok = parse1("window 2^31-1", web.h2_build_settings([web.H2Setting { id: 4, value: 2147483647 }]))
+    check("window max ok", ok.settings[0].value == 2147483647)
+    expect_err("frame size 16383", web.h2_build_settings([web.H2Setting { id: 5, value: 16383 }]), 1, false)
+    expect_err("frame size 2^24", web.h2_build_settings([web.H2Setting { id: 5, value: 16777216 }]), 1, false)
+    let fs = parse1("frame size max", web.h2_build_settings([web.H2Setting { id: 5, value: 16777215 }]))
+    check("frame size max ok", fs.settings[0].value == 16777215)
+    expect_err("length 5", web.h2_build_frame(4, 0, 0, unhex("0001000000")), 6, false)
+    expect_err("length 7", web.h2_build_frame(4, 0, 0, unhex("00010000001000")), 6, false)
+    expect_err("ack with payload", web.h2_build_frame(4, 1, 0, unhex("000100001000")), 6, false)
+    expect_err("on a stream", web.h2_build_frame(4, 0, 1, ""), 1, false)
+end
+
+func test_ping_goaway()
+    let f = parse1("ping", web.h2_build_ping(unhex("0102030405060708"), false))
+    check("ping", f.kind == 6 and not f.ack and hexs(f.data) == "0102030405060708")
+    let a = parse1("ping ack", web.h2_build_ping(unhex("ffffffffffffffff"), true))
+    check("ping ack", a.ack and hexs(a.data) == "ffffffffffffffff")
+    expect_err("ping length", web.h2_build_frame(6, 0, 0, unhex("0102030405060708" + "09")), 6, false)
+    expect_err("ping short", web.h2_build_frame(6, 0, 0, unhex("01")), 6, false)
+    expect_err("ping stream", web.h2_build_frame(6, 0, 1, unhex("0102030405060708")), 1, false)
+    let g = parse1("goaway", web.h2_build_goaway(31, 11, "calm down"))
+    check("goaway", g.kind == 7 and g.last_stream == 31 and g.code == 11 and g.data == "calm down")
+    let h = parse1("goaway no debug", web.h2_build_goaway(0, 0, ""))
+    check("goaway plain", h.last_stream == 0 and h.code == 0 and h.data == "")
+    expect_err("goaway short", web.h2_build_frame(7, 0, 0, unhex("0000000100")), 6, false)
+    expect_err("goaway stream", web.h2_build_frame(7, 0, 1, unhex("0000000100000000")), 1, false)
+end
+
+func test_continuation_unknown()
+    let c = parse1("continuation", web.h2_build_continuation(1, unhex("8286"), true))
+    check("continuation", c.kind == 9 and c.end_headers and hexs(c.data) == "8286")
+    let d = parse1("continuation open", web.h2_build_continuation(1, "x", false))
+    check("continuation open", not d.end_headers)
+    expect_err("continuation stream 0", web.h2_build_continuation(0, "x", true), 1, false)
+    let u = parse1("unknown", web.h2_build_frame(200, 255, 0, "abc"))
+    check("unknown type kept", u.kind == 200 and u.data == "abc" and u.flags == 255)
+    let p = parse1("push promise", web.h2_build_frame(5, 4, 1, unhex("00000002") + "x"))
+    check("push promise raw", p.kind == 5 and p.data.len == 5)
+end
+
+func test_stream_ids()
+    // the reserved bit of the stream id is dropped
+    let raw = unhex("000001" + "00" + "00" + "80000001") + "a"
+    let f = parse1("reserved bit", raw)
+    check("stream id 31 bits", f.stream == 1)
+    let g = parse1("big stream id", web.h2_build_data(2147483647, "a", false))
+    check("max stream id", g.stream == 2147483647)
+end
+
+func test_sizes()
+    let max = 16384
+    let ok = web.h2_build_data(1, zeros(max), false)
+    match web.h2_parse_frame(ok, 0, 16384)
+        ok(p) -> check("frame at the maximum", p.ready and p.frame.data.len == max)
+        err(e) -> check("frame at the maximum: {e.message}", false)
+    end
+    let big = web.h2_build_data(1, zeros(max + 1), false)
+    let e = parse_err(big, 16384)
+    check("oversized frame is an error", e != nil)
+    expect_err("oversized frame", big, 6, false)
+    // reported from the header alone, before the payload has arrived
+    let head = big.__raw_slice(0, 9)
+    expect_err("oversized frame header only", head, 6, false)
+    // a larger limit accepts it
+    match web.h2_parse_frame(big, 0, 32768)
+        ok(p) -> check("larger limit", p.ready and p.frame.data.len == max + 1)
+        err(e2) -> check("larger limit: {e2.message}", false)
+    end
+    // 24-bit length field
+    let huge = unhex("ffffff" + "00" + "00" + "00000001")
+    expect_err("length 2^24-1", huge, 6, false)
+    // the smallest limit also applies to SETTINGS
+    expect_err("oversized settings", web.h2_build_frame(4, 0, 0, zeros(16386)), 6, false)
+end
+
+func test_incremental()
+    var stream = web.h2_build_settings([web.H2Setting { id: 3, value: 100 }]) + web.h2_build_headers(1, unhex("828684"), false, true, 3) + web.h2_build_data(1, "body", true) + web.h2_build_ping(unhex("0000000000000001"), false)
+    // every proper prefix of the first frame is "not ready"
+    let first = web.h2_build_settings([web.H2Setting { id: 3, value: 100 }])
+    for n in 0..first.len
+        match web.h2_parse_frame(stream.__raw_slice(0, n), 0, 16384)
+            ok(p) -> check("prefix {n} not ready", not p.ready)
+            err(e) -> check("prefix {n}: {e.message}", false)
+        end
+    end
+    // walk the four frames
+    var pos = 0
+    var kinds: []int = []
+    while pos < stream.len
+        match web.h2_parse_frame(stream, pos, 16384)
+            ok(p) ->
+                check("walk ready", p.ready)
+                kinds.add(p.frame.kind)
+                pos += p.used
+            err(e) ->
+                check("walk: {e.message}", false)
+                break
+        end
+    end
+    check("walk kinds", kinds.len == 4 and kinds[0] == 4 and kinds[1] == 1 and kinds[2] == 0 and kinds[3] == 6)
+    check("walk consumed everything", pos == stream.len)
+    // nothing left
+    match web.h2_parse_frame(stream, stream.len, 16384)
+        ok(p) -> check("empty rest", not p.ready)
+        err(e) -> check("empty rest", false)
+    end
+end
+
+func test_header_block()
+    // HPACK block split in CONTINUATION frames of 5 bytes, parsed, joined and decoded
+    var enc = web.hpack_encoder(4096, true)
+    let list: []web.HpackField = [web.hpack_field(":method", "GET"), web.hpack_field(":path", "/index.html"), web.hpack_field(":authority", "www.example.com"), web.hpack_field("x-long", "a value that is quite long indeed, more than five bytes")]
+    let block = web.hpack_encode(ref enc, list)
+    let wire = web.h2_build_header_block(1, block, true, 5)
+    var pos = 0
+    var joined = ""
+    var count = 0
+    var ended = false
+    while pos < wire.len
+        match web.h2_parse_frame(wire, pos, 16384)
+            ok(p) ->
+                pos += p.used
+                count += 1
+                if count == 1
+                    check("first is HEADERS", p.frame.kind == 1 and p.frame.end_stream and not p.frame.end_headers)
+                else
+                    check("rest are CONTINUATION", p.frame.kind == 9)
+                end
+                check("fragment size", p.frame.data.len <= 5)
+                joined = joined + p.frame.data
+                ended = p.frame.end_headers
+            err(e) ->
+                check("header block: {e.message}", false)
+                break
+        end
+    end
+    check("last has END_HEADERS", ended)
+    check("fragments join to the block", hexs(joined) == hexs(block) and count == (block.len + 4) / 5)
+    var dec = web.hpack_decoder(4096, 100000, 100000)
+    match web.hpack_decode(ref dec, joined)
+        ok(b) -> check("decoded after reassembly", b.fields.len == 4 and b.fields[3].value == list[3].value)
+        err(e) -> check("decode: {e.message}", false)
+    end
+    // a block that fits is a single HEADERS frame with END_HEADERS
+    let one = web.h2_build_header_block(3, "abc", false, 16384)
+    let f = parse1("single headers", one)
+    check("single", f.kind == 1 and f.end_headers and not f.end_stream)
+    let e0 = web.h2_build_header_block(3, "", true, 16384)
+    let f0 = parse1("empty block frame", e0)
+    check("empty block frame", f0.end_headers and f0.end_stream and f0.data == "")
+end
+
+func test_errors_codes()
+    var d = web.hpack_decoder(4096, 100, 100)
+    match web.hpack_decode(ref d, unhex("80"))
+        ok(b) -> check("hpack error expected", false)
+        err(e) ->
+            check("hpack error maps to COMPRESSION_ERROR", web.h2_err_code(e) == 9)
+            check("hpack error is a connection error", not web.h2_err_is_stream(e))
+    end
+    check("code names", web.h2_code_name(0) == "NO_ERROR" and web.h2_code_name(11) == "ENHANCE_YOUR_CALM" and web.h2_code_name(13) == "HTTP_1_1_REQUIRED" and web.h2_code_name(77) == "CODE_77")
+    check("preface", web.h2_preface().len == 24 and text.starts_with(web.h2_preface(), "PRI * HTTP/2.0"))
+end
+
+func main()
+    test_data()
+    test_headers()
+    test_priority_rst()
+    test_rst_window()
+    test_settings()
+    test_ping_goaway()
+    test_continuation_unknown()
+    test_stream_ids()
+    test_sizes()
+    test_incremental()
+    test_header_block()
+    test_errors_codes()
+    if fails == 0
+        print("frames ok {checks}")
+    else
+        print("frames FAILED {fails} of {checks}")
+    end
+end

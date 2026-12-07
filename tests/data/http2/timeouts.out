@@ -1,0 +1,21 @@
+slow request, at once: HEADERS 3 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+slow request, at once: DATA 3 3 '3 -' end
+slow request, later: HEADERS 1 :status=408 content-type=text/plain; charset=utf-8 content-length=15
+slow request, later: DATA 1 15 'request timeout' end
+slow request, later: RST 1 CANCEL
+slow request, next stream: HEADERS 5 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+slow request, next stream: DATA 5 3 '5 -' end
+closed: false
+idle: GOAWAY NO_ERROR last=5
+closed: true
+pinging peer: 8 frames, goaway: false
+closed: false
+silent after pings: GOAWAY NO_ERROR last=0
+closed: true
+half a frame: GOAWAY ENHANCE_YOUR_CALM last=0
+closed: true
+unfinished block: GOAWAY ENHANCE_YOUR_CALM last=1
+closed: true
+stalled upload: HEADERS 1 :status=408 content-type=text/plain; charset=utf-8 content-length=15
+stalled upload: DATA 1 15 'stalled after 5' end
+stalled upload: RST 1 NO_ERROR

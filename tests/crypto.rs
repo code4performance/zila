@@ -101,6 +101,41 @@ f96b697d7cb7938d525a2f31aaf161d0
 57edf4a22be3c955ac49da2e2107b67a
 ";
 
+const SHA1_BODY: &str = r#"
+print(crypto.hex(crypto.sha1("")))
+print(crypto.hex(crypto.sha1("abc")))
+print(crypto.hex(crypto.sha1("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")))
+var st = crypto.sha1_new()
+let big = text.repeat("a", 1000000)
+var at = 0
+while at < big.len
+    var to = at + 7
+    if to > big.len
+        to = big.len
+    end
+    st.add(big.slice(at, to))
+    at = to
+end
+print(crypto.hex(st.finish()))
+print(crypto.hex(crypto.sha1(big)))
+"#;
+
+const SHA1_EXPECTED: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709
+a9993e364706816aba3e25717850c26c9cd0d89d
+84983e441c3bd26ebaae4aa1f95129e5e54670f1
+34aa973cd4c4daa4f61eeb2bdbad27316534016f
+34aa973cd4c4daa4f61eeb2bdbad27316534016f
+";
+
+#[test]
+fn sha1_matches_the_published_vectors_and_streaming_equals_one_shot() {
+    let src = program(SHA1_BODY);
+    assert_eq!(run(&src), SHA1_EXPECTED);
+    if let Some(linux) = run_linux(&src) {
+        assert_eq!(linux, SHA1_EXPECTED);
+    }
+}
+
 #[test]
 fn sha256_and_md5_match_the_published_vectors_and_streaming_equals_one_shot() {
     let src = program(HASH_BODY);

@@ -1,0 +1,108 @@
+func main()
+    var app = echo_server()
+    app.get("/stream", func(req)
+        return stream(200, "text/plain", func(w)
+            try w.write("a")
+            await sleep(200)
+            try w.write("b")
+            await sleep(200)
+            try w.write("c")
+            return
+        end)
+    end)
+    app.get("/fixed", func(req)
+        var res = stream(200, "text/plain", func(w)
+            try w.write("hel")
+            try w.write("lo")
+            return
+        end)
+        res.headers["Content-Length"] = "5"
+        return res
+    end)
+    app.get("/short", func(req)
+        var res = stream(200, "text/plain", func(w)
+            try w.write("hel")
+            return
+        end)
+        res.headers["Content-Length"] = "5"
+        return res
+    end)
+    app.get("/sse", func(req)
+        return sse(func(ev)
+            try ev.event("one")
+            await sleep(200)
+            try ev.named("tick", "two")
+            return
+        end)
+    end)
+    app.get("/fail", func(req)
+        return stream(200, "text/plain", func(w)
+            try w.write("partial")
+            return error(errors.Other, "boom")
+        end)
+    end)
+    app.get("/endless", func(req)
+        return stream(200, "text/plain", func(w)
+            var n = 0
+            while true
+                match w.write("z")
+                    ok -> n += 1
+                    err(e) ->
+                        logs.add("producer stopped after some writes ({n >= 2}): {e.message}")
+                        return e
+                end
+                await sleep(20)
+            end
+            return
+        end)
+    end)
+    app.get("/big", func(req)
+        return stream(200, "text/plain", func(w)
+            for i in 0..20
+                try w.write(text.repeat("q", 10000))
+            end
+            return
+        end)
+    end)
+
+    var c = fresh(app)
+    put(c, rget(c, 1, "/stream"))
+    show("stream at 80 ms", c)
+    await sleep(200)
+    show("stream at 280 ms", c)
+    await sleep(250)
+    show("stream end", c)
+    put(c, mkreq(c, 3, "HEAD", "/stream", [], true))
+    show("head", c)
+    put(c, rget(c, 5, "/fixed"))
+    show("fixed", c)
+    put(c, rget(c, 7, "/short"))
+    show("short", c)
+    put(c, rget(c, 9, "/sse"))
+    show("sse start", c)
+    await sleep(250)
+    show("sse", c)
+    put(c, rget(c, 11, "/fail"))
+    show("producer error", c)
+    put(c, rget(c, 13, "/users/1"))
+    show("connection alive", c)
+
+    // the producer writes faster than the peer's window allows
+    put(c, rget(c, 15, "/big"))
+    show("big (window 65535)", c)
+    put(c, h2_build_window_update(0, 500000) + h2_build_window_update(15, 500000))
+    show("big after update", c)
+
+    // the client cancels a download: the producer's next write fails
+    put(c, rget(c, 17, "/endless"))
+    await sleep(100)
+    let before = collect(c)
+    put(c, h2_build_rst_stream(17, 8))
+    await sleep(100)
+    for l in logs
+        print("log: {l}")
+    end
+    print("received data before cancel: {before.len > 2}")
+    let after = collect(c)
+    print("frames after cancel: {after.len}")
+end

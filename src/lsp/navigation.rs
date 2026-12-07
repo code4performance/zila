@@ -106,12 +106,16 @@ fn find_decl(file: &File, target: &Referent) -> Option<Span> {
 }
 
 /// The copy of a standard-library source that definitions point into: the sources are part of the
-/// compiler, so they are written to a folder of the temporary directory when first needed.
-fn std_file(module: &str) -> Option<PathBuf> {
-    let src = std_source(module)?;
+/// compiler, so they are written to a folder of the temporary directory when first needed. A
+/// package of one file is `zila-std/<module>.zila`; a package of several is `zila-std/<module>/`
+/// with one copy per file.
+fn std_file(module: &str, file: Option<(&str, &str)>) -> Option<PathBuf> {
     let dir = std::env::temp_dir().join("zila-std");
-    std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("{}.zila", module));
+    let (path, src) = match file {
+        None => (dir.join(format!("{}.zila", module)), std_source(module)?),
+        Some((name, text)) => (dir.join(module).join(name.rsplit('/').next().unwrap_or(name)), text),
+    };
+    std::fs::create_dir_all(path.parent()?).ok()?;
     if std::fs::read_to_string(&path).ok().as_deref() != Some(src) {
         std::fs::write(&path, src).ok()?;
     }
@@ -124,7 +128,13 @@ fn std_location(target: &Referent) -> Option<(String, Json)> {
     let src = std_source(&module)?;
     let file = crate::parser::parse_source(src).ok()?;
     let span = find_decl(&file, target)?;
-    let path = std_file(&module)?;
+    if crate::codegen_x64::std_files(&module, false).is_some_and(|f| f.len() > 1) {
+        let (name, text, line) = crate::codegen_x64::std_file_line(&module, false, span.line)?;
+        let path = std_file(&module, Some((name, text)))?;
+        let end = line + (span.end_line - span.line);
+        return Some((path_to_uri(&path), range_of(text, Span::new(line, span.col, end, span.end_col))));
+    }
+    let path = std_file(&module, None)?;
     Some((path_to_uri(&path), range_of(src, span)))
 }
 

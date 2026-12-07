@@ -1,0 +1,32 @@
+upload: WINDOW_UPDATE 1 524288
+upload: HEADERS 1 :status=200 content-type=text/plain; charset=utf-8 content-length=11
+upload: DATA 1 11 'got 2000000' end
+window updates needed: true
+echo: HEADERS 3 :status=200 content-type=text/plain; charset=utf-8 content-length=11
+echo: DATA 3 11 'hello world' end
+padded: HEADERS 5 :status=200 content-type=text/plain; charset=utf-8 content-length=6
+padded: DATA 5 6 'padded' end
+trailers: HEADERS 7 :status=200 content-type=text/plain; charset=utf-8 content-length=4
+trailers: DATA 7 4 'body' end
+content-length above max_body: HEADERS 1 :status=413 content-type=text/plain; charset=utf-8 content-length=22
+content-length above max_body: DATA 1 22 'request body too large' end
+content-length above max_body: RST 1 NO_ERROR
+chunks above max_body: HEADERS 3 :status=413 content-type=text/plain; charset=utf-8 content-length=22
+chunks above max_body: DATA 3 22 'request body too large' end
+chunks above max_body: RST 3 NO_ERROR
+then: RST 3 STREAM_CLOSED
+then: HEADERS 5 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+then: DATA 5 3 '1 -' end
+after the handler read: WINDOW_UPDATE 1 524288
+end of the body: HEADERS 1 :status=200 content-type=text/plain; charset=utf-8 content-length=11
+end of the body: DATA 1 11 'late 606208' end
+stream upload: HEADERS 1 :status=200 content-type=text/plain; charset=utf-8 content-length=13
+stream upload: DATA 1 13 'total 3145728' end
+window updates needed: true
+remaining: HEADERS 1 :status=200 content-type=text/plain; charset=utf-8 content-length=14
+remaining: DATA 1 14 'remaining 1000' end
+remaining: RST 1 NO_ERROR
+log: read failed: the request stream was reset
+stalled upload: HEADERS 1 :status=408 content-type=application/json content-length=38
+stalled upload: DATA 1 38 '{"error":"no data arrived for 200 ms"}' end
+stalled upload: RST 1 NO_ERROR

@@ -1,0 +1,534 @@
+// =====================================================================
+// HTTP/2 frame codec (RFC 9113 section 4 and 6), part of the `web` package.
+//
+// Socket-free: `h2_parse_frame` takes the bytes received so far (a `text` whose bytes are the
+// data) and returns the next whole frame, or says more bytes are needed; the `h2_build_*`
+// functions return the bytes of one frame. Everything is handled byte by byte, never by slicing
+// inside a character.
+//
+// Names: every top-level declaration starts with `h2_` or `H2` so it cannot collide with the rest
+// of the package.
+//
+// Errors: a failure is an error whose message starts with the HTTP/2 error code name followed by
+// `(connection)` or `(stream)`, for example `FRAME_SIZE_ERROR (connection): ...`.
+// `h2_err_code(e)` gives the code number and `h2_err_is_stream(e)` says whether only the stream
+// is affected (RST_STREAM) rather than the whole connection (GOAWAY).
+// =====================================================================
+
+package web
+
+use crypto
+use errors
+use text
+
+// Frame types
+let H2_DATA: int = 0
+let H2_HEADERS: int = 1
+let H2_PRIORITY: int = 2
+let H2_RST_STREAM: int = 3
+let H2_SETTINGS: int = 4
+let H2_PUSH_PROMISE: int = 5
+let H2_PING: int = 6
+let H2_GOAWAY: int = 7
+let H2_WINDOW_UPDATE: int = 8
+let H2_CONTINUATION: int = 9
+
+// Flags
+let H2_FLAG_END_STREAM: int = 1
+let H2_FLAG_ACK: int = 1
+let H2_FLAG_END_HEADERS: int = 4
+let H2_FLAG_PADDED: int = 8
+let H2_FLAG_PRIORITY: int = 32
+
+// Error codes, in numeric order: the code of a name is its index
+let H2_ERROR_NAMES: []text = ["NO_ERROR", "PROTOCOL_ERROR", "INTERNAL_ERROR", "FLOW_CONTROL_ERROR", "SETTINGS_TIMEOUT", "STREAM_CLOSED", "FRAME_SIZE_ERROR", "REFUSED_STREAM", "CANCEL", "COMPRESSION_ERROR", "CONNECT_ERROR", "ENHANCE_YOUR_CALM", "INADEQUATE_SECURITY", "HTTP_1_1_REQUIRED"]
+
+// Setting identifiers
+let H2_SETTING_HEADER_TABLE_SIZE: long = 1
+let H2_SETTING_ENABLE_PUSH: long = 2
+let H2_SETTING_MAX_CONCURRENT_STREAMS: long = 3
+let H2_SETTING_INITIAL_WINDOW_SIZE: long = 4
+let H2_SETTING_MAX_FRAME_SIZE: long = 5
+let H2_SETTING_MAX_HEADER_LIST_SIZE: long = 6
+
+let H2_MAX_WINDOW: long = 2147483647
+let H2_MIN_FRAME_SIZE: long = 16384
+let H2_MAX_FRAME_SIZE: long = 16777215
+
+// The client connection preface.
+pub func h2_preface() -> text
+    return "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+end
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+// The name of an error code (`CODE_n` for unknown ones).
+pub func h2_code_name(code: long) -> text
+    if code >= 0 and code < long(H2_ERROR_NAMES.len)
+        return H2_ERROR_NAMES[int(code)]
+    end
+    return "CODE_{code}"
+end
+
+func h2_error(code: int, stream: bool, detail: text) -> error?
+    var scope = "connection"
+    if stream
+        scope = "stream"
+    end
+    return error(errors.InvalidInput, "{H2_ERROR_NAMES[code]} ({scope}): {detail}")
+end
+
+// The HTTP/2 error code an error from this codec or from HPACK stands for (INTERNAL_ERROR, 2,
+// for any other error).
+pub func h2_err_code(e: error) -> long
+    for i in 0..H2_ERROR_NAMES.len
+        if text.starts_with(e.message, H2_ERROR_NAMES[i])
+            return long(i)
+        end
+    end
+    return 2
+end
+
+// True when the error affects only one stream (answer with RST_STREAM), false for a connection error.
+pub func h2_err_is_stream(e: error) -> bool
+    return text.contains(e.message, " (stream):")
+end
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+pub type H2Setting = record
+    pub id: long
+    pub value: long
+end
+
+// The settings of one side of a connection (RFC 9113 section 6.5.2); -1 means unlimited.
+pub type H2Settings = record
+    pub header_table_size: long
+    pub enable_push: long
+    pub max_concurrent_streams: long
+    pub initial_window_size: long
+    pub max_frame_size: long
+    pub max_header_list_size: long
+end
+
+// The values in force before any SETTINGS frame.
+pub func h2_settings_default() -> H2Settings
+    return H2Settings { header_table_size: 4096, enable_push: 1, max_concurrent_streams: -1, initial_window_size: 65535, max_frame_size: 16384, max_header_list_size: -1 }
+end
+
+// Applies the settings of a received SETTINGS frame (already validated by `h2_parse_frame`).
+pub func h2_settings_apply(ref s: H2Settings, list: []H2Setting)
+    for it in list
+        if it.id == H2_SETTING_HEADER_TABLE_SIZE
+            s.header_table_size = it.value
+        else if it.id == H2_SETTING_ENABLE_PUSH
+            s.enable_push = it.value
+        else if it.id == H2_SETTING_MAX_CONCURRENT_STREAMS
+            s.max_concurrent_streams = it.value
+        else if it.id == H2_SETTING_INITIAL_WINDOW_SIZE
+            s.initial_window_size = it.value
+        else if it.id == H2_SETTING_MAX_FRAME_SIZE
+            s.max_frame_size = it.value
+        else if it.id == H2_SETTING_MAX_HEADER_LIST_SIZE
+            s.max_header_list_size = it.value
+        end
+    end
+end
+
+// ---------------------------------------------------------------------------
+// Frames
+// ---------------------------------------------------------------------------
+
+// A parsed frame. Which fields mean something depends on `kind`:
+//   DATA          data (without padding), end_stream, pad (padding bytes including the length byte; the
+//                 whole `length` counts against flow control)
+//   HEADERS       data (header block fragment), end_stream, end_headers, pad, has_priority, bad_priority, dep, exclusive, weight
+//   PRIORITY      dep, exclusive, weight
+//   RST_STREAM    code
+//   SETTINGS      ack, settings
+//   PING          ack, data (8 bytes)
+//   GOAWAY        last_stream, code, data (debug data)
+//   WINDOW_UPDATE increment
+//   CONTINUATION  data (header block fragment), end_headers
+// Other types (PUSH_PROMISE and unknown ones) keep their raw payload in `data`: the connection
+// rejects the first and ignores the others.
+pub type H2Frame = record
+    pub kind: int
+    pub flags: int
+    pub stream: long
+    pub length: long
+    pub data: text
+    pub end_stream: bool
+    pub end_headers: bool
+    pub ack: bool
+    pub pad: int
+    pub has_priority: bool
+    // HEADERS whose priority fields make the stream depend on itself: a stream error (RFC 9113
+    // section 5.3.1) the connection layer answers after decoding the block, so HPACK stays in step.
+    pub bad_priority: bool
+    pub dep: long
+    pub exclusive: bool
+    pub weight: int
+    pub code: long
+    pub increment: long
+    pub last_stream: long
+    pub settings: []H2Setting
+end
+
+func h2_blank(kind: int, flags: int, stream: long, length: long) -> H2Frame
+    return H2Frame { kind: kind, flags: flags, stream: stream, length: length, data: "", end_stream: false, end_headers: false, ack: false, pad: 0, has_priority: false, bad_priority: false, dep: 0, exclusive: false, weight: 0, code: 0, increment: 0, last_stream: 0, settings: [] }
+end
+
+// The result of `h2_parse_frame`: `ready` is false when the bytes do not hold a whole frame yet
+// (then `frame` is meaningless); otherwise `used` bytes were consumed.
+pub type H2Parsed = record
+    pub ready: bool
+    pub used: int
+    pub frame: H2Frame
+end
+
+func h2_be(s: text, at: int, n: int) -> long
+    var v: long = 0
+    for i in 0..n
+        v = (v << 8) bitor long(s.byte(at + i))
+    end
+    return v
+end
+
+// Parses the frame that starts at `pos` of `s`. `max_size` is the largest payload this side
+// accepts (SETTINGS_MAX_FRAME_SIZE); a longer frame is a FRAME_SIZE_ERROR connection error,
+// reported as soon as the nine header bytes are there, before the payload arrives.
+pub func h2_parse_frame(s: text, pos: int, max_size: long) -> H2Parsed or error
+    let avail = s.len - pos
+    let none = H2Parsed { ready: false, used: 0, frame: h2_blank(0, 0, 0, 0) }
+    if avail < 9
+        return none
+    end
+    let length = h2_be(s, pos, 3)
+    let kind = int(s.byte(pos + 3))
+    let flags = int(s.byte(pos + 4))
+    let stream = h2_be(s, pos + 5, 4) bitand 2147483647
+    if length > max_size
+        return h2_error(6, false, "frame of {length} bytes is above the maximum of {max_size}")
+    end
+    if long(avail) < 9 + length
+        return none
+    end
+    let payload = s.__raw_slice(pos + 9, pos + 9 + int(length))
+    let f = try h2_decode(kind, flags, stream, payload)
+    return H2Parsed { ready: true, used: 9 + int(length), frame: f }
+end
+
+// Interprets the payload of one frame whose header has been read.
+pub func h2_decode(kind: int, flags: int, stream: long, payload: text) -> H2Frame or error
+    var f = h2_blank(kind, flags, stream, long(payload.len))
+    let n = payload.len
+    if kind == H2_DATA
+        if stream == 0
+            return h2_error(1, false, "DATA on stream 0")
+        end
+        f.end_stream = (flags bitand H2_FLAG_END_STREAM) != 0
+        var lo = 0
+        var hi = n
+        if (flags bitand H2_FLAG_PADDED) != 0
+            if n < 1
+                return h2_error(6, false, "padded DATA without a pad length")
+            end
+            let pl = int(payload.byte(0))
+            if pl >= n
+                return h2_error(1, false, "padding of {pl} bytes does not fit in a payload of {n}")
+            end
+            lo = 1
+            hi = n - pl
+            f.pad = pl + 1
+        end
+        f.data = payload.__raw_slice(lo, hi)
+    else if kind == H2_HEADERS
+        if stream == 0
+            return h2_error(1, false, "HEADERS on stream 0")
+        end
+        f.end_stream = (flags bitand H2_FLAG_END_STREAM) != 0
+        f.end_headers = (flags bitand H2_FLAG_END_HEADERS) != 0
+        var lo = 0
+        var hi = n
+        if (flags bitand H2_FLAG_PADDED) != 0
+            if n < 1
+                return h2_error(6, false, "padded HEADERS without a pad length")
+            end
+            let pl = int(payload.byte(0))
+            lo = 1
+            hi = n - pl
+            f.pad = pl + 1
+            if hi < lo
+                return h2_error(1, false, "padding of {pl} bytes does not fit in a payload of {n}")
+            end
+        end
+        if (flags bitand H2_FLAG_PRIORITY) != 0
+            if hi - lo < 5
+                return h2_error(6, false, "HEADERS priority fields are cut short")
+            end
+            let dw = h2_be(payload, lo, 4)
+            f.has_priority = true
+            f.exclusive = (dw bitand 2147483648) != 0
+            f.dep = dw bitand 2147483647
+            f.weight = int(payload.byte(lo + 4)) + 1
+            lo += 5
+            f.bad_priority = f.dep == stream
+        end
+        f.data = payload.__raw_slice(lo, hi)
+    else if kind == H2_PRIORITY
+        if stream == 0
+            return h2_error(1, false, "PRIORITY on stream 0")
+        end
+        if n != 5
+            return h2_error(6, true, "PRIORITY of {n} bytes")
+        end
+        let dw = h2_be(payload, 0, 4)
+        f.has_priority = true
+        f.exclusive = (dw bitand 2147483648) != 0
+        f.dep = dw bitand 2147483647
+        f.weight = int(payload.byte(4)) + 1
+        if f.dep == stream
+            return h2_error(1, true, "stream {stream} depends on itself")
+        end
+    else if kind == H2_RST_STREAM
+        if stream == 0
+            return h2_error(1, false, "RST_STREAM on stream 0")
+        end
+        if n != 4
+            return h2_error(6, false, "RST_STREAM of {n} bytes")
+        end
+        f.code = h2_be(payload, 0, 4)
+    else if kind == H2_SETTINGS
+        if stream != 0
+            return h2_error(1, false, "SETTINGS on stream {stream}")
+        end
+        f.ack = (flags bitand H2_FLAG_ACK) != 0
+        if f.ack
+            if n != 0
+                return h2_error(6, false, "SETTINGS acknowledgement with a payload")
+            end
+            return f
+        end
+        if n % 6 != 0
+            return h2_error(6, false, "SETTINGS of {n} bytes is not a multiple of 6")
+        end
+        var at = 0
+        while at < n
+            let id = h2_be(payload, at, 2)
+            let v = h2_be(payload, at + 2, 4)
+            if id == H2_SETTING_ENABLE_PUSH and v > 1
+                return h2_error(1, false, "SETTINGS_ENABLE_PUSH of {v}")
+            end
+            if id == H2_SETTING_INITIAL_WINDOW_SIZE and v > H2_MAX_WINDOW
+                return h2_error(3, false, "SETTINGS_INITIAL_WINDOW_SIZE of {v}")
+            end
+            if id == H2_SETTING_MAX_FRAME_SIZE and (v < H2_MIN_FRAME_SIZE or v > H2_MAX_FRAME_SIZE)
+                return h2_error(1, false, "SETTINGS_MAX_FRAME_SIZE of {v}")
+            end
+            f.settings.add(H2Setting { id: id, value: v })
+            at += 6
+        end
+    else if kind == H2_PING
+        if stream != 0
+            return h2_error(1, false, "PING on stream {stream}")
+        end
+        if n != 8
+            return h2_error(6, false, "PING of {n} bytes")
+        end
+        f.ack = (flags bitand H2_FLAG_ACK) != 0
+        f.data = payload
+    else if kind == H2_GOAWAY
+        if stream != 0
+            return h2_error(1, false, "GOAWAY on stream {stream}")
+        end
+        if n < 8
+            return h2_error(6, false, "GOAWAY of {n} bytes")
+        end
+        f.last_stream = h2_be(payload, 0, 4) bitand 2147483647
+        f.code = h2_be(payload, 4, 4)
+        f.data = payload.__raw_slice(8, n)
+    else if kind == H2_WINDOW_UPDATE
+        if n != 4
+            return h2_error(6, false, "WINDOW_UPDATE of {n} bytes")
+        end
+        f.increment = h2_be(payload, 0, 4) bitand 2147483647
+        if f.increment == 0
+            return h2_error(1, stream != 0, "WINDOW_UPDATE of 0")
+        end
+    else if kind == H2_CONTINUATION
+        if stream == 0
+            return h2_error(1, false, "CONTINUATION on stream 0")
+        end
+        f.end_headers = (flags bitand H2_FLAG_END_HEADERS) != 0
+        f.data = payload
+    else
+        f.data = payload
+    end
+    return f
+end
+
+// ---------------------------------------------------------------------------
+// Building frames
+// ---------------------------------------------------------------------------
+
+func h2_push(ref out: []long, v: long, n: int)
+    for i in 0..n
+        out.add((v >> ((n - 1 - i) * 8)) bitand 255)
+    end
+end
+
+func h2_zeros(n: int) -> text
+    var z: []long = []
+    for i in 0..n
+        z.add(0)
+    end
+    return crypto.from_bytes(z)
+end
+
+// One frame: the nine byte header followed by `payload`.
+pub func h2_build_frame(kind: int, flags: int, stream: long, payload: text) -> text
+    var head: []long = []
+    h2_push(ref head, long(payload.len), 3)
+    head.add(long(kind))
+    head.add(long(flags))
+    h2_push(ref head, stream bitand 2147483647, 4)
+    return crypto.from_bytes(head) + payload
+end
+
+func h2_pad_wrap(payload: text, pad: int) -> text
+    if pad < 0
+        return payload
+    end
+    return crypto.from_bytes([long(pad)]) + payload + h2_zeros(pad)
+end
+
+// DATA; `pad` is the number of padding bytes (-1 for none: the padded flag is set only when 0 or more).
+pub func h2_build_data(stream: long, data: text, end_stream: bool, pad: int = -1) -> text
+    var flags = 0
+    if end_stream
+        flags = flags bitor H2_FLAG_END_STREAM
+    end
+    if pad >= 0
+        flags = flags bitor H2_FLAG_PADDED
+    end
+    return h2_build_frame(H2_DATA, flags, stream, h2_pad_wrap(data, pad))
+end
+
+// HEADERS carrying one header block fragment. `pad` as for DATA; a `dep` of 0 or more adds the
+// priority fields (`dep`, `exclusive`, `weight` 1..256).
+pub func h2_build_headers(stream: long, block: text, end_stream: bool, end_headers: bool, pad: int = -1, dep: long = -1, exclusive: bool = false, weight: int = 16) -> text
+    var flags = 0
+    if end_stream
+        flags = flags bitor H2_FLAG_END_STREAM
+    end
+    if end_headers
+        flags = flags bitor H2_FLAG_END_HEADERS
+    end
+    var body = block
+    if dep >= 0
+        flags = flags bitor H2_FLAG_PRIORITY
+        var pri: []long = []
+        var d = dep
+        if exclusive
+            d = d bitor 2147483648
+        end
+        h2_push(ref pri, d, 4)
+        pri.add(long(weight - 1))
+        body = crypto.from_bytes(pri) + body
+    end
+    if pad >= 0
+        flags = flags bitor H2_FLAG_PADDED
+    end
+    return h2_build_frame(H2_HEADERS, flags, stream, h2_pad_wrap(body, pad))
+end
+
+// A header block as HEADERS followed by CONTINUATION frames so that no payload is above `max_size`.
+pub func h2_build_header_block(stream: long, block: text, end_stream: bool, max_size: int) -> text
+    var out = ""
+    var at = 0
+    var first = true
+    while true
+        var to = at + max_size
+        if to > block.len
+            to = block.len
+        end
+        let last = to == block.len
+        let piece = block.__raw_slice(at, to)
+        if first
+            out = out + h2_build_headers(stream, piece, end_stream, last)
+        else
+            out = out + h2_build_continuation(stream, piece, last)
+        end
+        first = false
+        at = to
+        if last
+            break
+        end
+    end
+    return out
+end
+
+pub func h2_build_continuation(stream: long, block: text, end_headers: bool) -> text
+    var flags = 0
+    if end_headers
+        flags = H2_FLAG_END_HEADERS
+    end
+    return h2_build_frame(H2_CONTINUATION, flags, stream, block)
+end
+
+pub func h2_build_priority(stream: long, dep: long, exclusive: bool, weight: int) -> text
+    var p: []long = []
+    var d = dep
+    if exclusive
+        d = d bitor 2147483648
+    end
+    h2_push(ref p, d, 4)
+    p.add(long(weight - 1))
+    return h2_build_frame(H2_PRIORITY, 0, stream, crypto.from_bytes(p))
+end
+
+pub func h2_build_rst_stream(stream: long, code: long) -> text
+    var p: []long = []
+    h2_push(ref p, code, 4)
+    return h2_build_frame(H2_RST_STREAM, 0, stream, crypto.from_bytes(p))
+end
+
+pub func h2_build_settings(list: []H2Setting) -> text
+    var p: []long = []
+    for it in list
+        h2_push(ref p, it.id, 2)
+        h2_push(ref p, it.value, 4)
+    end
+    return h2_build_frame(H2_SETTINGS, 0, 0, crypto.from_bytes(p))
+end
+
+pub func h2_build_settings_ack() -> text
+    return h2_build_frame(H2_SETTINGS, H2_FLAG_ACK, 0, "")
+end
+
+// PING with exactly eight opaque bytes.
+pub func h2_build_ping(data: text, ack: bool) -> text
+    var flags = 0
+    if ack
+        flags = H2_FLAG_ACK
+    end
+    return h2_build_frame(H2_PING, flags, 0, data)
+end
+
+pub func h2_build_goaway(last_stream: long, code: long, debug: text) -> text
+    var p: []long = []
+    h2_push(ref p, last_stream, 4)
+    h2_push(ref p, code, 4)
+    return h2_build_frame(H2_GOAWAY, 0, 0, crypto.from_bytes(p) + debug)
+end
+
+pub func h2_build_window_update(stream: long, increment: long) -> text
+    var p: []long = []
+    h2_push(ref p, increment, 4)
+    return h2_build_frame(H2_WINDOW_UPDATE, 0, stream, crypto.from_bytes(p))
+end

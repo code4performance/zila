@@ -1,0 +1,121 @@
+func pattern(n: int) -> text
+    return text.repeat("0123456789", n / 10)
+end
+
+func sum_data(frames: []H2Frame, id: long) -> long
+    var n: long = 0
+    for f in frames
+        if f.kind == H2_DATA and f.stream == id
+            n += long(f.data.len)
+        end
+    end
+    return n
+end
+
+// Downloads /big/<total> reading like a client with a window of `start`: grants `step` more per round.
+func download(c: Cli, id: long, total: long, start: long, step: long)
+    var granted = start
+    var got: long = 0
+    var body = ""
+    var biggest = 0
+    var over = false
+    var ended = false
+    var rounds = 0
+    while not ended and rounds < 200
+        settle()
+        for f in collect_frames(c)
+            if f.kind == H2_DATA and f.stream == id
+                got += long(f.data.len)
+                body = body + f.data
+                if f.data.len > biggest
+                    biggest = f.data.len
+                end
+                if f.end_stream
+                    ended = true
+                end
+            end
+        end
+        if got > granted
+            over = true
+        end
+        if not ended
+            put(c, h2_build_window_update(0, step) + h2_build_window_update(id, step))
+            granted += step
+        end
+        rounds += 1
+    end
+    print("received {got} of {total}, ended {ended}, intact {body == pattern(int(total))}, within window {not over}, frame max {biggest}")
+end
+
+func main()
+    var app = echo_server()
+    app.get("/big/:n", func(req)
+        let n = int(text.parse_long(req.param("n") ?? "0") ?? 0)
+        return text(200, pattern(n))
+    end)
+    // a response far above the initial window: the server stops at the window
+    var c = fresh(app)
+    put(c, rget(c, 1, "/big/300000"))
+    settle()
+    var frames = collect_frames(c)
+    print("first window: {sum_data(frames, 1)} bytes")
+    put(c, h2_build_window_update(0, 100000) + h2_build_window_update(1, 100000))
+    settle()
+    frames = collect_frames(c)
+    print("after a 100000 update: {sum_data(frames, 1)} bytes")
+    c = fresh(app)
+    put(c, rget(c, 1, "/big/300000"))
+    download(c, 1, 300000, 65535, 100000)
+
+    // the peer's smaller initial window and a later change of it
+    c = fresh(app)
+    put(c, h2_build_frame(H2_SETTINGS, 0, 0, crypto.from_bytes([0, 4, 0, 0, 3, 232])))
+    put(c, rget(c, 1, "/big/50000"))
+    settle()
+    frames = collect_frames(c)
+    print("initial window 1000: {sum_data(frames, 1)} bytes")
+    put(c, h2_build_frame(H2_SETTINGS, 0, 0, crypto.from_bytes([0, 4, 0, 0, 39, 16])))
+    settle()
+    frames = collect_frames(c)
+    print("initial window raised to 10000: {sum_data(frames, 1)} more bytes")
+
+    // a peer with a smaller maximum frame size gets smaller frames
+    c = fresh(app)
+    put(c, rget(c, 1, "/users/1"))
+    settle()
+    frames = collect_frames(c)
+    c = fresh(app)
+    put(c, rget(c, 1, "/big/40000"))
+    put(c, h2_build_window_update(0, 1000000) + h2_build_window_update(1, 1000000))
+    settle()
+    var biggest = 0
+    var total: long = 0
+    for f in collect_frames(c)
+        if f.kind == H2_DATA
+            total += long(f.data.len)
+            if f.data.len > biggest
+                biggest = f.data.len
+            end
+        end
+    end
+    print("large update: {total} bytes, frame max {biggest}")
+
+    // a blocked peer: stream reset with CANCEL after write_timeout, others go on
+    var slow = echo_server()
+    slow.write_timeout = 200
+    slow.get("/big/:n", func(req)
+        return text(200, pattern(100000))
+    end)
+    c = fresh(slow)
+    put(c, h2_build_window_update(0, 1000000))
+    put(c, rget(c, 1, "/big/100000"))
+    settle()
+    frames = collect_frames(c)
+    print("blocked: {sum_data(frames, 1)} bytes sent")
+    put(c, rget(c, 3, "/users/1"))
+    show("other stream while blocked", c)
+    await sleep(300)
+    show("after write_timeout", c)
+    put(c, rget(c, 5, "/users/1"))
+    show("connection still works", c)
+end

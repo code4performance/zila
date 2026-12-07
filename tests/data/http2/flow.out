@@ -1,0 +1,12 @@
+first window: 65535 bytes
+after a 100000 update: 100000 bytes
+received 300000 of 300000, ended true, intact true, within window true, frame max 16384
+initial window 1000: 1000 bytes
+initial window raised to 10000: 9000 more bytes
+large update: 40000 bytes, frame max 16384
+blocked: 65535 bytes sent
+other stream while blocked: HEADERS 3 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+other stream while blocked: DATA 3 3 '1 -' end
+after write_timeout: RST 1 CANCEL
+connection still works: HEADERS 5 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+connection still works: DATA 5 3 '1 -' end

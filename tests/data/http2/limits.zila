@@ -1,0 +1,195 @@
+// Attack limits (add-web-http2 task 5.1): rapid reset, RST rate, reply queue (ping flood), empty
+// DATA, CONTINUATION count and header-block bound. Each flood ends in GOAWAY ENHANCE_YOUR_CALM and
+// the numbers printed show that memory and running handlers stay bounded.
+
+var running = 0
+var peak = 0
+var started = 0
+
+// A connection whose writes wait while `gate` is closed: a peer that does not read.
+var gate = true
+
+func gated_send(w: Wire) -> func(text) -> error
+    return func(data)
+        while not gate
+            await sleep(2)
+        end
+        w.out.add(data)
+        return
+    end
+end
+
+func connect_gated(app: Server) -> Cli
+    let w = new_wire()
+    let cx = context_of(app)
+    spawn h2_serve(cx, true, wire_fill(w), gated_send(w), wire_close(w))
+    return Cli { w: w, enc: hpack_encoder(4096, false), dec: hpack_decoder(4096, 1000000, 1000000), buf: "" }
+end
+
+func kind_count(lines: []text, prefix: text) -> int
+    var n = 0
+    for l in lines
+        if text.starts_with(l, prefix)
+            n += 1
+        end
+    end
+    return n
+end
+
+func main()
+    let app = echo_server()
+    app.get("/hold", func(req)
+        running += 1
+        started += 1
+        if running > peak
+            peak = running
+        end
+        await sleep(1500)
+        running -= 1
+        return text(200, "held")
+    end)
+
+    // rapid reset: open and reset streams as fast as possible; the slot stays taken until the
+    // handler ended, so no more than max_streams handlers run, and the connection is closed
+    // after 200 resets
+    var c = fresh(app)
+    for i in 0..1000
+        let id = long(1 + 2 * i)
+        put(c, rget(c, id, "/hold"))
+        for k in 0..4
+            task.yield()
+        end
+        put(c, h2_build_rst_stream(id, 8))
+    end
+    settle()
+    let lines = collect(c)
+    print("rapid reset: refused {kind_count(lines, "RST")}, goaway: {kind_count(lines, "GOAWAY ENHANCE_YOUR_CALM")}")
+    print("rapid reset: handlers started {started}, peak running {peak}, bounded: {peak <= 100}")
+    await sleep(1600)
+    print("rapid reset: running at the end {running}")
+
+    // a few resets are fine
+    c = fresh(app)
+    for i in 0..50
+        let id = long(1 + 2 * i)
+        put(c, mkreq(c, id, "POST", "/count", [], false))
+        put(c, h2_build_rst_stream(id, 8))
+    end
+    put(c, rget(c, 101, "/users/5"))
+    show("50 resets", c)
+
+    // ping flood: the peer does not read, so the acknowledgements pile up in the queue
+    gate = false
+    c = connect_gated(app)
+    hello(c)
+    settle()
+    var pings = ""
+    for i in 0..500
+        pings = pings + h2_build_ping(text.repeat("p", 8), false)
+    end
+    put(c, pings)
+    settle()
+    gate = true
+    settle()
+    let pl = collect(c)
+    print("ping flood: acks written {kind_count(pl, "PING-ACK")} of 500, bounded: {kind_count(pl, "PING-ACK") <= 100}")
+    for l in pl
+        if text.starts_with(l, "GOAWAY")
+            print("ping flood: {l}")
+        end
+    end
+
+    // a SETTINGS flood does the same
+    gate = false
+    c = connect_gated(app)
+    hello(c)
+    settle()
+    var sets = ""
+    for i in 0..500
+        sets = sets + h2_build_settings([])
+    end
+    put(c, sets)
+    settle()
+    gate = true
+    settle()
+    let sl = collect(c)
+    print("settings flood: acks written {kind_count(sl, "SETTINGS-ACK")}, bounded: {kind_count(sl, "SETTINGS-ACK") <= 100}")
+    print("settings flood: goaway {kind_count(sl, "GOAWAY ENHANCE_YOUR_CALM")}")
+
+    // a client that reads its acknowledgements may ping as much as it likes
+    c = fresh(app)
+    for i in 0..300
+        put(c, h2_build_ping("12345678", false))
+        if i % 20 == 19
+            await sleep(3)
+        end
+    end
+    settle()
+    let ok_lines = collect(c)
+    print("reading peer: {kind_count(ok_lines, "PING-ACK")} acks, goaway {kind_count(ok_lines, "GOAWAY")}")
+
+    // empty DATA frames: ten in a row are tolerated, an eleventh is not; data in between resets the count
+    c = fresh(app)
+    put(c, mkreq(c, 1, "POST", "/count", [], false))
+    for i in 0..10
+        put(c, h2_build_data(1, "", false))
+    end
+    put(c, h2_build_data(1, "x", false))
+    for i in 0..10
+        put(c, h2_build_data(1, "", false))
+    end
+    put(c, h2_build_data(1, "yy", true))
+    show("empty data within limit", c)
+    c = fresh(app)
+    put(c, mkreq(c, 1, "POST", "/count", [], false))
+    for i in 0..11
+        put(c, h2_build_data(1, "", false))
+    end
+    show("empty data flood", c)
+
+    // CONTINUATION: more than 32 frames in a block
+    c = fresh(app)
+    put(c, h2_build_headers(1, "a", true, false))
+    for i in 0..1000
+        put(c, h2_build_continuation(1, "bbbbbbbbbbbbbbbb", false))
+    end
+    show("continuation flood", c)
+    // exactly 32 is accepted as far as the count goes (the block is garbage, so COMPRESSION_ERROR)
+    c = fresh(app)
+    put(c, h2_build_headers(1, "a", true, false))
+    for i in 0..31
+        put(c, h2_build_continuation(1, "b", false))
+    end
+    put(c, h2_build_continuation(1, "b", true))
+    show("32 continuations", c)
+    // the block bound: max(2 * max_head, 16384) bytes
+    let big = text.repeat("c", 16384)
+    c = fresh(app)
+    put(c, h2_build_headers(1, big, true, false))
+    put(c, h2_build_continuation(1, big, false))
+    put(c, h2_build_continuation(1, big, false))
+    show("block above the bound", c)
+    var small = echo_server()
+    small.max_head = 4096
+    c = fresh(small)
+    put(c, h2_build_headers(1, text.repeat("c", 16384), true, false))
+    put(c, h2_build_continuation(1, "c", false))
+    show("block above the bound (small max_head)", c)
+    // a block within the bound is a well-formed block: decoded as a whole
+    c = fresh(app)
+    let block = hpack_encode(ref c.enc, fields_of("GET", "/users/9", [hf("x-pad", text.repeat("p", 3000))]))
+    put(c, h2_build_headers(1, block.__raw_slice(0, 5), true, false))
+    put(c, h2_build_continuation(1, block.__raw_slice(5, 40), false))
+    put(c, h2_build_continuation(1, block.__raw_slice(40, block.len), true))
+    show("split block", c)
+
+    // a HEADERS whose priority fields make the stream depend on itself is a stream error; its block
+    // is still decoded, so the next request (which uses the table entries it added) works
+    c = fresh(app)
+    let first = hpack_encode(ref c.enc, fields_of("GET", "/users/1", [hf("x-repeat", "value-one")]))
+    put(c, h2_build_headers(1, first, true, true, -1, 1, false, 16))
+    show("self-dependent HEADERS", c)
+    let second = hpack_encode(ref c.enc, fields_of("GET", "/users/2", [hf("x-repeat", "value-one")]))
+    put(c, h2_build_headers(3, second, true, true))
+    show("after the self-dependent HEADERS", c)
+end

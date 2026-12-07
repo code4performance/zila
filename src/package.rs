@@ -897,16 +897,28 @@ fn merge_text(dir: &Path, expected: &str, extra: &[PathBuf]) -> Result<(String, 
     if files.is_empty() {
         return Err(format!("package '{}' has no .zila files in {}", expected, dir.display()));
     }
+    let mut texts = Vec::new();
+    for f in &files {
+        texts.push((f.display().to_string(), file_label(f), read_source(f)?));
+    }
+    merge_files(expected, &texts)
+}
+
+/// Merges the files of the package `expected` given as (name for messages, label, text): the
+/// `package` line, the union of the `use` lines in first-seen order, then the body of each file in
+/// order (a header line becomes a blank line, so lines keep their numbers inside a body). Returns
+/// the merged text and the (label, body) of each file for the duplicate check. A package of a
+/// project and one embedded in the compiler go through here, so they follow the same rules.
+pub fn merge_files(expected: &str, files: &[(String, String, String)]) -> Result<(String, Vec<(String, String)>), String> {
     let mut uses: Vec<String> = Vec::new();
     let mut bodies = String::new();
     let mut parts = Vec::new();
-    for f in &files {
-        let text = read_source(f)?;
-        let sp = split_file(&text);
+    for (name, label, text) in files {
+        let sp = split_file(text);
         match &sp.package {
             Some(p) if p == expected => {}
-            Some(p) => return Err(format!("{}: the file says `package {}` but the package is '{}'", f.display(), p, expected)),
-            None => return Err(format!("{}: the file has no `package {}` line", f.display(), expected)),
+            Some(p) => return Err(format!("{}: the file says `package {}` but the package is '{}'", name, p, expected)),
+            None => return Err(format!("{}: the file has no `package {}` line", name, expected)),
         }
         for u in &sp.uses {
             if !uses.contains(u) {
@@ -914,7 +926,7 @@ fn merge_text(dir: &Path, expected: &str, extra: &[PathBuf]) -> Result<(String, 
             }
         }
         let body = sp.body.join("\n");
-        parts.push((file_label(f), body.clone()));
+        parts.push((label.clone(), body.clone()));
         bodies.push_str(&body);
         bodies.push('\n');
     }
@@ -925,6 +937,29 @@ fn merge_text(dir: &Path, expected: &str, extra: &[PathBuf]) -> Result<(String, 
     }
     out.push_str(&bodies);
     Ok((out, parts))
+}
+
+/// For the files of `merge_files` (same order): each label, the line of the merged text its first
+/// line is, and its number of lines.
+pub fn merged_layout(files: &[(String, String, String)]) -> Vec<(String, u32, u32)> {
+    let mut uses: Vec<String> = Vec::new();
+    let mut sizes = Vec::new();
+    for (_, label, text) in files {
+        let sp = split_file(text);
+        for u in sp.uses {
+            if !uses.contains(&u) {
+                uses.push(u);
+            }
+        }
+        sizes.push((label.clone(), sp.body.len() as u32));
+    }
+    let mut start = 2 + uses.len() as u32;
+    let mut out = Vec::new();
+    for (l, n) in sizes {
+        out.push((l, start, n));
+        start += n;
+    }
+    out
 }
 
 /// Where the files of the package `module` (a key the installed project knows) start in the merged
@@ -975,7 +1010,7 @@ fn declared_names(file: &File) -> Vec<String> {
     v
 }
 
-fn check_duplicates(parts: &[(String, String)], expected: &str) -> Result<(), String> {
+pub fn check_duplicates(parts: &[(String, String)], expected: &str) -> Result<(), String> {
     let mut seen: HashMap<String, String> = HashMap::new();
     for (label, body) in parts {
         let text = format!("package {}\n{}", expected, body);

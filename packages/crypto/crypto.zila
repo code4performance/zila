@@ -16,7 +16,7 @@
 // RFC 2104 and RFC 4231 (HMAC), RFC 8018 and RFC 7914 (PBKDF2) and RFC 4648 (base64).
 //
 // This library is for protocol use (logins, tokens, checksums): it offers no ciphers or
-// signatures, and `md5` exists for old protocols only, not for security.
+// signatures, and `md5` and `sha1` exist for old protocols only, not for security.
 // =====================================================================
 
 package crypto
@@ -240,6 +240,125 @@ end
 // The SHA-256 digest of `data`: 32 bytes.
 pub func sha256(data: text) -> text
     var st = sha256_new()
+    st.add(data)
+    return st.finish()
+end
+
+// ---------------------------------------------------------------------------
+// SHA-1 (legacy protocols only)
+// ---------------------------------------------------------------------------
+
+// A SHA-1 computation in progress: `add` data in pieces, then `finish`.
+pub type Sha1 = record
+    h: []long
+    w: []long
+    pending: text
+    total: long
+end
+
+// A new SHA-1 computation.
+pub func sha1_new() -> Sha1
+    var w: []long = []
+    for i in 0..80
+        w.add(0)
+    end
+    return Sha1 { h: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0], w: w, pending: "", total: 0 }
+end
+
+func sha1_block(ref st: Sha1, s: text, off: int)
+    for i in 0..16
+        st.w[i] = be32(s, off + i * 4)
+    end
+    for i in 16..80
+        st.w[i] = rotl(st.w[i - 3] bitxor st.w[i - 8] bitxor st.w[i - 14] bitxor st.w[i - 16], 1)
+    end
+    var a = st.h[0]
+    var b = st.h[1]
+    var c2 = st.h[2]
+    var d = st.h[3]
+    var e = st.h[4]
+    for i in 0..80
+        var f: long = 0
+        var k: long = 0
+        if i < 20
+            f = (b bitand c2) bitor (((bitnot b) bitand M32) bitand d)
+            k = 0x5a827999
+        else if i < 40
+            f = b bitxor c2 bitxor d
+            k = 0x6ed9eba1
+        else if i < 60
+            f = (b bitand c2) bitor (b bitand d) bitor (c2 bitand d)
+            k = 0x8f1bbcdc
+        else
+            f = b bitxor c2 bitxor d
+            k = 0xca62c1d6
+        end
+        let t = (rotl(a, 5) + f + e + k + st.w[i]) bitand M32
+        e = d
+        d = c2
+        c2 = rotl(b, 30)
+        b = a
+        a = t
+    end
+    st.h[0] = (st.h[0] + a) bitand M32
+    st.h[1] = (st.h[1] + b) bitand M32
+    st.h[2] = (st.h[2] + c2) bitand M32
+    st.h[3] = (st.h[3] + d) bitand M32
+    st.h[4] = (st.h[4] + e) bitand M32
+end
+
+// Feeds more data (any length, including empty).
+pub func (ref st: Sha1) add(data: text)
+    st.total += long(data.len)
+    var pos = 0
+    if st.pending.len > 0
+        let need = 64 - st.pending.len
+        if data.len < need
+            st.pending = st.pending + data
+            return
+        end
+        let block = st.pending + data.__raw_slice(0, need)
+        sha1_block(ref st, block, 0)
+        st.pending = ""
+        pos = need
+    end
+    while data.len - pos >= 64
+        sha1_block(ref st, data, pos)
+        pos += 64
+    end
+    if pos < data.len
+        st.pending = data.__raw_slice(pos, data.len)
+    end
+end
+
+// The 20-byte digest of everything added. The computation cannot be used afterwards.
+pub func (ref st: Sha1) finish() -> text
+    let bits = st.total * 8
+    var tail = to_bytes(st.pending)
+    tail.add(128)
+    while tail.len % 64 != 56
+        tail.add(0)
+    end
+    push_be32(ref tail, (bits >> 32) bitand M32)
+    push_be32(ref tail, bits bitand M32)
+    let t = from_bytes(tail)
+    var i = 0
+    while i < t.len
+        sha1_block(ref st, t, i)
+        i += 64
+    end
+    st.pending = ""
+    var out: []long = []
+    for k in 0..5
+        push_be32(ref out, st.h[k])
+    end
+    return from_bytes(out)
+end
+
+// The SHA-1 digest of `data`: 20 bytes. Broken for security; only for protocols that require it
+// (the WebSocket handshake, for one).
+pub func sha1(data: text) -> text
+    var st = sha1_new()
     st.add(data)
     return st.finish()
 end

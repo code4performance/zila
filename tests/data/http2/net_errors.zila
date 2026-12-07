@@ -1,0 +1,51 @@
+let ca = "@DIR@/ca.pem"
+var app = web.server(port: 0, host: "127.0.0.1")
+try app.tls("@DIR@/server.pem", "@DIR@/server.key")
+app.get("/v", func(req)
+    return web.text(200, "{req.version}")
+end)
+app.get("/slow", func(req)
+    await sleep(300)
+    return web.text(200, "slow")
+end)
+let up = try app.start()
+// upper-case header name: stream error
+var c = try h2_open(up.port, ["h2"], ca)
+try h2_start(c)
+try h2_send(c, h2_headers(c, 1, "GET", "/v", [web.hpack_field("X-Test", "1")], true))
+print(try h2_exchange(c, 1))
+// the connection goes on
+try h2_send(c, h2_headers(c, 3, "GET", "/v", [], true))
+print(try h2_exchange(c, 3))
+// oversized frame
+c = try h2_open(up.port, ["h2"], ca)
+try h2_start(c)
+try h2_send(c, web.h2_build_frame(0, 0, 1, text.repeat("a", 20000)))
+print(try h2_exchange(c, 1))
+// decreasing stream id
+c = try h2_open(up.port, ["h2"], ca)
+try h2_start(c)
+try h2_send(c, h2_headers(c, 5, "GET", "/v", [], true))
+try h2_send(c, h2_headers(c, 3, "GET", "/v", [], true))
+print(try h2_exchange(c, 3))
+// content-length that disagrees with the DATA
+c = try h2_open(up.port, ["h2"], ca)
+try h2_start(c)
+try h2_send(c, h2_headers(c, 1, "POST", "/v", [web.hpack_field("content-length", "10")], false) + web.h2_build_data(1, "12345", true))
+print(try h2_exchange(c, 1))
+// HPACK integer with 20 continuation bytes
+c = try h2_open(up.port, ["h2"], ca)
+try h2_start(c)
+var bad: []long = [127]
+for i in 0..20
+    bad.add(255)
+end
+bad.add(1)
+try h2_send(c, web.h2_build_headers(1, crypto.from_bytes(bad), true, true))
+print(try h2_exchange(c, 1))
+// two streams: the fast one ends first
+c = try h2_open(up.port, ["h2"], ca)
+try h2_start(c)
+try h2_send(c, h2_headers(c, 1, "GET", "/slow", [], true) + h2_headers(c, 3, "GET", "/v", [], true))
+print(try h2_order(c, 2))
+up.stop()

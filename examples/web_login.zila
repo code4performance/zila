@@ -1,0 +1,50 @@
+// Cookies on `use web`: a login that keeps the user in a signed cookie, and a client with a jar.
+//
+//   zila examples/web_login.zila -o web_login.exe
+//
+// `web.sign_cookie` adds an HMAC-SHA-256 to the value, so a browser (or this client) cannot change
+// it: `req.signed_cookie` gives `nil` for a cookie that was tampered with. The client keeps the
+// cookie in a jar, sends it back on the redirect and on later requests, and drops it when the
+// server expires it.
+
+package main
+
+use web
+
+let secret = "change-me-in-production"
+
+func main() -> error
+    var app = web.server(port: 0)
+    app.post("/login", func(req)
+        let signed = try web.sign_cookie(secret, try web.cookie("user", "ana"))
+        return web.redirect("/home").with_cookie(signed)
+    end)
+    app.get("/home", func(req)
+        let user = req.signed_cookie(secret, "user")
+        if user == nil
+            return web.text(401, "please log in")
+        end
+        return web.text(200, "hello {user ?? "stranger"}")
+    end)
+    app.post("/logout", func(req)
+        return web.text(200, "bye").with_cookie(try web.expire_cookie("user"))
+    end)
+    let running = try app.start()
+    let base = "http://127.0.0.1:{running.port}"
+
+    let none: Map<text, text> = {}
+    var opts = web.client_options()
+    opts.jar = web.jar()
+    let login = try web.request_with(opts, web.Post, base + "/login", none, "")
+    print("login: {login.status} {login.body}")
+    let home = try web.request_with(opts, web.Get, base + "/home", none, "")
+    print("home: {home.status} {home.body}")
+    let logout = try web.request_with(opts, web.Post, base + "/logout", none, "")
+    print("logout: {logout.status} {logout.cookies.len} Set-Cookie line")
+    let again = try web.request_with(opts, web.Get, base + "/home", none, "")
+    print("after logout: {again.status} {again.body}")
+    let anonymous = try web.get(base + "/home")
+    print("no jar: {anonymous.status}")
+    running.stop()
+    return
+end

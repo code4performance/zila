@@ -1,0 +1,56 @@
+stream at 80 ms: HEADERS 1 :status=200 content-type=text/plain
+stream at 80 ms: DATA 1 1 'a'
+stream at 280 ms: DATA 1 1 'b'
+stream end: DATA 1 1 'c'
+stream end: DATA 1 0 end
+head: HEADERS 3 :status=200 content-type=text/plain end
+fixed: HEADERS 5 :status=200 content-type=text/plain content-length=5
+fixed: DATA 5 3 'hel'
+fixed: DATA 5 2 'lo'
+fixed: DATA 5 0 end
+short: HEADERS 7 :status=200 content-type=text/plain content-length=5
+short: DATA 7 3 'hel'
+short: RST 7 INTERNAL_ERROR
+sse start: HEADERS 9 :status=200 content-type=text/event-stream cache-control=no-cache x-accel-buffering=no
+sse start: DATA 9 11 'data: one
+
+'
+sse: DATA 9 23 'event: tick
+data: two
+
+'
+sse: DATA 9 0 end
+producer error: HEADERS 11 :status=200 content-type=text/plain
+producer error: DATA 11 7 'partial'
+producer error: RST 11 INTERNAL_ERROR
+connection alive: HEADERS 13 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+connection alive: DATA 13 3 '1 -' end
+big (window 65535): HEADERS 15 :status=200 content-type=text/plain
+big (window 65535): DATA 15 10000
+big (window 65535): DATA 15 10000
+big (window 65535): DATA 15 10000
+big (window 65535): DATA 15 10000
+big (window 65535): DATA 15 10000
+big (window 65535): DATA 15 10000
+big (window 65535): DATA 15 5480
+big after update: DATA 15 4520
+big after update: DATA 15 10000
+big after update: DATA 15 10000
+big after update: DATA 15 10000
+big after update: DATA 15 10000
+big after update: DATA 15 10000
+big after update: DATA 15 10000
+big after update: DATA 15 10000
+big after update: DATA 15 10000
+big after update: DATA 15 10000
+big after update: DATA 15 10000
+big after update: DATA 15 10000
+big after update: DATA 15 10000
+big after update: DATA 15 10000
+big after update: DATA 15 0 end
+log: web: GET /short: the response declared 5 bytes and wrote 3
+log: web: GET /fail: the stream ended with an error: boom
+log: producer stopped after some writes (true): the stream was reset
+log: web: GET /endless: the stream ended with an error: the stream was reset
+received data before cancel: true
+frames after cancel: 0

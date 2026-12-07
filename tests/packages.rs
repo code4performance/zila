@@ -46,8 +46,12 @@ fn the_non_core_libraries_live_in_packages_and_the_compiler_embeds_them_from_the
         let manifest = std::fs::read_to_string(format!("packages/{}/zila.toml", n)).unwrap();
         assert!(manifest.contains(&format!("name = \"{}\"", n)) && manifest.contains("version = "), "packages/{}/zila.toml", n);
         // the compiler's copy is the package's file
-        let embedded = norm(zila::codegen_x64::std_source(n).unwrap().to_string());
-        assert!(embedded == norm(std::fs::read_to_string(format!("packages/{}/{}.zila", n, n)).unwrap()), "{}", n);
+        // (a package of several files: each embedded file is the file on disk, see tests/std_multi_file.rs)
+        assert!(zila::codegen_x64::std_source(n).is_some(), "{}", n);
+        for (path, text) in zila::codegen_x64::std_package_files(n, false).unwrap() {
+            assert!(norm(text.to_string()) == norm(std::fs::read_to_string(path).unwrap()), "{}", path);
+        }
+        assert!(zila::codegen_x64::std_package_files(n, false).unwrap().iter().any(|(p, _)| *p == format!("packages/{}/{}.zila", n, n)), "{}", n);
     }
     assert!(Path::new("packages/zila.toml").is_file());
 }

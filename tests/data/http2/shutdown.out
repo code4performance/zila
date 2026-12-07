@@ -1,0 +1,22 @@
+stop: GOAWAY NO_ERROR last=1
+closed: false
+new stream after stop: RST 3 REFUSED_STREAM
+finished: HEADERS 1 :status=200 content-type=text/plain; charset=utf-8 content-length=8
+finished: DATA 1 8 'slow 400' end
+closed: true
+stuck: GOAWAY NO_ERROR last=1
+closed after 230 ms: false
+closed after 530 ms: true
+idle connection: GOAWAY NO_ERROR last=0
+closed: true
+stream stop: HEADERS 1 :status=200 content-type=text/plain
+stream stop: GOAWAY NO_ERROR last=1
+stream stop: RST 1 INTERNAL_ERROR
+pieces before the stop: true
+peer goaway: RST 3 REFUSED_STREAM
+closed: false
+peer goaway, finished: HEADERS 1 :status=200 content-type=text/plain; charset=utf-8 content-length=8
+peer goaway, finished: DATA 1 8 'slow 400' end
+closed: true
+idle peer goaway, closed: true
+stuck peer goaway, closed: true

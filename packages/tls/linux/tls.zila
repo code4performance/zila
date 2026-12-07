@@ -12,7 +12,9 @@
 //   try await conn.write("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
 //   let reply = try await conn.read(4096)
 //
-// `read` returns empty text when the server closed the connection.
+// `read` returns empty text once the peer sent its close_notify (a clean end). A connection that
+// ends without one is an error, `TLS: connection closed without close_notify`: the data may have
+// been cut. `close()` sends close_notify before closing the socket.
 //
 //   tls.connect_with(host, port, tls.Options{ alpn: ["tds/8.0"], require_alpn: false, ca_file: "" })
 //   tls.upgrade(conn, host)       // start TLS on a connection that already exchanged plain bytes
@@ -20,6 +22,14 @@
 // `alpn` offers application protocols (`conn.protocol()` is the one the server chose, or empty
 // text); `ca_file` is a PEM file of extra certificate authorities trusted for that one connection
 // (the system's are still trusted, and the chain and host name are always checked).
+//
+// A server (a PEM certificate chain and key, loaded once, shared by every connection):
+//
+//   let config = try tls.server_config("cert.pem", "key.pem", tls.ServerOptions{ alpn: ["h2", "http/1.1"] })
+//   let raw = try await listener.accept()
+//   let conn = try await tls.accept(raw, config)     // closes raw when the handshake fails
+//
+// `conn.reader()` and `conn.writer()` give the buffered reader and writer of `net.Conn`.
 // =====================================================================
 
 package tls
@@ -29,9 +39,20 @@ use sys
 use errors
 use net
 use text
+use bufio
 
 #[link("ssl")]
 extern "C" func TLS_client_method() -> usize
+extern "C" func TLS_server_method() -> usize
+extern "C" func SSL_CTX_ctrl(ctx: usize, command: i32, larg: i64, parg: *u8) -> i64
+extern "C" func SSL_CTX_use_certificate_chain_file(ctx: usize, file: *u8) -> i32
+extern "C" func SSL_CTX_use_PrivateKey_file(ctx: usize, file: *u8, kind: i32) -> i32
+extern "C" func SSL_CTX_check_private_key(ctx: usize) -> i32
+extern "C" func SSL_CTX_get0_certificate(ctx: usize) -> usize
+extern "C" func SSL_CTX_get0_privatekey(ctx: usize) -> usize
+extern "C" func SSL_CTX_set_alpn_select_cb(ctx: usize, callback: extern "C" func(usize, *u8, *u8, *u8, u32, *u8) -> i32, arg: *u8)
+extern "C" func SSL_select_next_proto(out: *u8, outlen: *u8, server: *u8, server_len: u32, client: *u8, client_len: u32) -> i32
+extern "C" func SSL_set_accept_state(ssl: usize)
 extern "C" func SSL_CTX_new(method: usize) -> usize
 extern "C" func SSL_CTX_free(ctx: usize)
 extern "C" func SSL_CTX_set_default_verify_paths(ctx: usize) -> i32
@@ -61,6 +82,11 @@ extern "C" func BIO_ctrl_pending(bio: usize) -> usize
 extern "C" func ERR_get_error() -> u64
 extern "C" func ERR_error_string_n(code: u64, buffer: *u8, size: usize)
 extern "C" func X509_verify_cert_error_string(code: i64) -> *u8
+extern "C" func X509_get0_notBefore(cert: usize) -> usize
+extern "C" func X509_get0_notAfter(cert: usize) -> usize
+extern "C" func X509_cmp_current_time(time: usize) -> i32
+extern "C" func EVP_PKEY_get_base_id(key: usize) -> i32
+extern "C" func EVP_PKEY_get_bits(key: usize) -> i32
 
 let SSL_ERROR_SSL = 1
 let SSL_ERROR_WANT_READ = 2
@@ -68,6 +94,11 @@ let SSL_ERROR_WANT_WRITE = 3
 let SSL_ERROR_ZERO_RETURN = 6
 let SSL_VERIFY_PEER = 1
 let SSL_CTRL_SET_TLSEXT_HOSTNAME = 55
+let SSL_CTRL_SET_MIN_PROTO_VERSION = 123
+let TLS1_2_VERSION = 0x0303
+let SSL_FILETYPE_PEM = 1
+let EVP_PKEY_RSA = 6
+let EVP_PKEY_EC = 408
 
 // An open TLS connection. Releases its OpenSSL state when the last reference goes away.
 #[shared]
@@ -78,6 +109,8 @@ pub type Conn = record
     wbio: usize
     proto: text
     pub open: bool
+    done: bool
+    keep: ServerConfig
 end
 
 pub func (ref conn: Conn) drop()
@@ -198,7 +231,7 @@ pub func (conn: Conn) protocol() -> text
 end
 
 async func handshake(raw: net.Conn, host: text, opts: Options) -> Conn or error
-    let conn = Conn{ raw: raw, ssl: usize(0), rbio: usize(0), wbio: usize(0), proto: "", open: false }
+    let conn = Conn{ raw: raw, ssl: usize(0), rbio: usize(0), wbio: usize(0), proto: "", open: false, done: false, keep: empty_config() }
     var ctx = usize(0)
     unsafe
         ctx = SSL_CTX_new(TLS_client_method())
@@ -294,16 +327,7 @@ async func handshake(raw: net.Conn, host: text, opts: Options) -> Conn or error
         end
     end
     if opts.alpn.len > 0
-        let out = sys.Scratch{}
-        unsafe
-            SSL_get0_alpn_selected(conn.ssl, &out.a, &out.b)
-        end
-        if out.a != 0 and out.b > 0
-            let name_ptr: *u8 = out.a
-            unsafe
-                conn.proto = c.from_bytes(name_ptr, out.b)
-            end
-        end
+        conn.proto = selected_protocol(conn)
         if conn.proto == "" and opts.require_alpn
             release(ref conn)
             return error(errors.Io, "TLS handshake with {host} failed: the server selected none of the offered protocols ({offered})")
@@ -346,9 +370,10 @@ pub async func (conn: Conn) write(data: text) -> error
     return
 end
 
-// Receives up to `max` bytes; empty text means the server closed the connection.
+// Receives up to `max` bytes; empty text means the peer sent close_notify (a clean end), and the
+// error `TLS: connection closed without close_notify` that the socket ended before it did.
 pub async func (conn: Conn) read(max: long) -> text or error
-    if not conn.open
+    if not conn.open or conn.done
         return ""
     end
     let b = sys.buffer(max + 1)
@@ -366,12 +391,14 @@ pub async func (conn: Conn) read(max: long) -> text or error
             return c.from_bytes(b.ptr, n)
         end
         if e == SSL_ERROR_ZERO_RETURN
+            conn.done = true
             return ""
         end
         if e == SSL_ERROR_WANT_READ
             let alive = try await feed(conn)
             if not alive
-                return ""
+                conn.done = true
+                return error(errors.Io, "TLS: connection closed without close_notify")
             end
         else
             if e != SSL_ERROR_WANT_WRITE
@@ -382,8 +409,426 @@ pub async func (conn: Conn) read(max: long) -> text or error
     return ""
 end
 
-// Closes the connection now.
+// Sends close_notify (without waiting for the peer's) and closes the connection now.
 pub async func (conn: Conn) close()
+    if conn.open
+        unsafe
+            SSL_shutdown(conn.ssl)
+        end
+        // best effort: the peer may be gone already
+        let sent = await flush(conn)
+    end
     release(ref conn)
     await conn.raw.close()
+end
+
+// =====================================================================
+// Server side
+// =====================================================================
+
+// What `server_config` takes besides the files: `alpn` is the server's list of application
+// protocols in preference order (empty: no ALPN).
+pub type ServerOptions = record
+    pub alpn: []text
+end
+
+// A certificate chain and its private key, loaded once and shared by every connection that
+// `accept` runs with it. `wire` is the ALPN list the selection callback reads (a 4-byte length,
+// then the names each with a length byte); it must outlive the connections, which hold the config.
+#[shared]
+pub type ServerConfig = record
+    pub alpn: []text
+    ctx: usize
+    wire: sys.Buf
+end
+
+pub func (ref cfg: ServerConfig) drop()
+    if cfg.ctx != usize(0)
+        unsafe
+            SSL_CTX_free(cfg.ctx)
+        end
+        cfg.ctx = usize(0)
+    end
+end
+
+func empty_config() -> ServerConfig
+    return ServerConfig{ alpn: [], ctx: usize(0), wire: sys.buffer(1) }
+end
+
+func rd32(p: *u8, off: long) -> long
+    var v: long = 0
+    unsafe
+        v = long(p[off]) bitor (long(p[off + 1]) << 8) bitor (long(p[off + 2]) << 16) bitor (long(p[off + 3]) << 24)
+    end
+    return v
+end
+
+// Reads a whole file now (the files of `server_config` are read once, at startup).
+func read_file_sync(path: text) -> text or error
+    var fd: long = 0
+    unsafe
+        fd = sys.syscall(2, long(c.cstr(path)), 0x80000, 0, 0, 0, 0)
+    end
+    if sys.failed(fd)
+        return sys.error_for(fd, path)
+    end
+    let size = sys.syscall(8, fd, 0, 2, 0, 0, 0)
+    if sys.failed(size)
+        sys.syscall(3, fd, 0, 0, 0, 0, 0)
+        return sys.error_for(size, path)
+    end
+    let b = sys.buffer(size + 1)
+    var done: long = 0
+    while done < size
+        let got = sys.syscall(17, fd, long(b.ptr + done), size - done, done, 0, 0)
+        if got == -4
+            continue
+        end
+        if sys.failed(got)
+            sys.syscall(3, fd, 0, 0, 0, 0, 0)
+            return sys.error_for(got, path)
+        end
+        if got == 0
+            break
+        end
+        done += got
+    end
+    sys.syscall(3, fd, 0, 0, 0, 0, 0)
+    var out = ""
+    unsafe
+        out = c.from_bytes(b.ptr, done)
+    end
+    return out
+end
+
+// Called by OpenSSL during a server handshake: picks the first protocol of the server's list (in
+// `arg`) that the client offered. No overlap: no ALPN answer, and the handshake goes on.
+func alpn_select(ssl: usize, out: *u8, outlen: *u8, offered: *u8, offered_len: u32, arg: *u8) -> i32
+    var answer: i32 = 3
+    unsafe
+        let n = rd32(arg, 0)
+        if SSL_select_next_proto(out, outlen, arg + 4, u32(n), offered, offered_len) == 1
+            answer = 0
+        end
+    end
+    return answer
+end
+
+func free_ctx(ctx: usize)
+    unsafe
+        SSL_CTX_free(ctx)
+    end
+end
+
+// Loads a PEM certificate chain (leaf first) and a PEM private key. Fails, naming the file, when
+// a file cannot be read or parsed, the key type is not supported (RSA of 2048 bits or more, ECDSA
+// P-256 or P-384), the key does not match the first certificate, or that certificate has expired.
+pub func server_config(cert_file: text, key_file: text, opts: ServerOptions) -> ServerConfig or error
+    let cert_pem = try read_file_sync(cert_file)
+    let key_pem = try read_file_sync(key_file)
+    if text.index_of(cert_pem, "-----BEGIN CERTIFICATE-----") < 0
+        return error(errors.InvalidInput, "TLS: the certificate file {cert_file} holds no certificate (PEM expected)")
+    end
+    if text.index_of(key_pem, "ENCRYPTED") >= 0
+        return error(errors.InvalidInput, "TLS: the key {key_file} is encrypted, which is not supported")
+    end
+    if text.index_of(key_pem, "-----BEGIN PRIVATE KEY-----") < 0 and text.index_of(key_pem, "-----BEGIN RSA PRIVATE KEY-----") < 0 and text.index_of(key_pem, "-----BEGIN EC PRIVATE KEY-----") < 0
+        return error(errors.InvalidInput, "TLS: the key file {key_file} holds no private key (PKCS#8, PKCS#1 RSA or SEC1 EC in PEM)")
+    end
+    var ctx = usize(0)
+    unsafe
+        ctx = SSL_CTX_new(TLS_server_method())
+    end
+    if ctx == usize(0)
+        return error(errors.Io, last_error("TLS: cannot create a context (is OpenSSL 3 installed?)"))
+    end
+    let cfg = empty_config()
+    cfg.ctx = ctx
+    cfg.alpn = opts.alpn
+    var loaded: long = 0
+    unsafe
+        SSL_CTX_ctrl(ctx, i32(SSL_CTRL_SET_MIN_PROTO_VERSION), i64(TLS1_2_VERSION), 0)
+        loaded = long(SSL_CTX_use_certificate_chain_file(ctx, c.cstr(cert_file)))
+    end
+    if loaded != 1
+        return error(errors.InvalidInput, "TLS: the certificate file {cert_file} holds a certificate that cannot be read")
+    end
+    // the validity of the leaf, reported after the key checks (as on Windows)
+    var validity: long = 0
+    unsafe
+        let leaf = SSL_CTX_get0_certificate(ctx)
+        if X509_cmp_current_time(X509_get0_notAfter(leaf)) < 0
+            validity = 1
+        end
+        if X509_cmp_current_time(X509_get0_notBefore(leaf)) > 0
+            validity = -1
+        end
+    end
+    unsafe
+        loaded = long(SSL_CTX_use_PrivateKey_file(ctx, c.cstr(key_file), i32(SSL_FILETYPE_PEM)))
+    end
+    if loaded != 1
+        // OpenSSL checks the key against the certificate while loading it
+        if text.index_of(last_error(""), "mismatch") >= 0
+            return error(errors.InvalidInput, "TLS: the key {key_file} does not match the certificate {cert_file}")
+        end
+        return error(errors.InvalidInput, "TLS: the key file {key_file} holds no private key (PKCS#8, PKCS#1 RSA or SEC1 EC in PEM)")
+    end
+    var kind: long = 0
+    var bits: long = 0
+    unsafe
+        let pkey = SSL_CTX_get0_privatekey(ctx)
+        if pkey != usize(0)
+            kind = long(EVP_PKEY_get_base_id(pkey))
+            bits = long(EVP_PKEY_get_bits(pkey))
+        end
+    end
+    if kind == EVP_PKEY_RSA
+        if bits < 2048
+            return error(errors.Unsupported, "TLS: the RSA key {key_file} has {bits} bits (2048 or more are needed)")
+        end
+    else
+        if not (kind == EVP_PKEY_EC and (bits == 256 or bits == 384))
+            return error(errors.Unsupported, "TLS: the key {key_file} is not supported (RSA of 2048 bits or more, ECDSA P-256 or P-384)")
+        end
+    end
+    var matches: long = 0
+    unsafe
+        matches = long(SSL_CTX_check_private_key(ctx))
+    end
+    if matches != 1
+        return error(errors.InvalidInput, "TLS: the key {key_file} does not match the certificate {cert_file}")
+    end
+    if validity > 0
+        return error(errors.InvalidInput, "TLS: the certificate {cert_file} has expired")
+    end
+    if validity < 0
+        return error(errors.InvalidInput, "TLS: the certificate {cert_file} is not valid yet")
+    end
+    if opts.alpn.len > 0
+        // bytes above 127 would not survive as a char: protocol names are ASCII
+        var total: long = 0
+        for n in opts.alpn
+            total += 1 + long(n.len)
+        end
+        let wb = sys.buffer(4 + total)
+        unsafe
+            wb.ptr[0] = u8(total bitand 255)
+            wb.ptr[1] = u8((total >> 8) bitand 255)
+            wb.ptr[2] = u8((total >> 16) bitand 255)
+            wb.ptr[3] = u8((total >> 24) bitand 255)
+            var at: long = 4
+            for n in opts.alpn
+                wb.ptr[at] = u8(long(n.len))
+                for i in 0..n.len
+                    wb.ptr[at + 1 + i] = n.byte(i)
+                end
+                at += 1 + long(n.len)
+            end
+            cfg.wire = wb
+            SSL_CTX_set_alpn_select_cb(ctx, alpn_select, wb.ptr)
+        end
+    end
+    return cfg
+end
+
+// Runs the server handshake on an accepted connection. On failure the connection is closed.
+pub async func accept(raw: net.Conn, config: ServerConfig) -> Conn or error
+    let r = await accept_handshake(raw, config)
+    match r
+        ok(conn) -> return conn
+        err(e) ->
+            await raw.close()
+            return error(e.kind, e.message)
+    end
+    return error(errors.Io, "TLS: unreachable")
+end
+
+async func accept_handshake(raw: net.Conn, config: ServerConfig) -> Conn or error
+    let conn = Conn{ raw: raw, ssl: usize(0), rbio: usize(0), wbio: usize(0), proto: "", open: false, done: false, keep: config }
+    if config.ctx == usize(0)
+        return error(errors.InvalidInput, "TLS: the server configuration is empty")
+    end
+    unsafe
+        conn.ssl = SSL_new(config.ctx)
+    end
+    if conn.ssl == usize(0)
+        return error(errors.Io, last_error("TLS: cannot create a connection"))
+    end
+    conn.open = true
+    unsafe
+        conn.rbio = BIO_new(BIO_s_mem())
+        conn.wbio = BIO_new(BIO_s_mem())
+        SSL_set_bio(conn.ssl, conn.rbio, conn.wbio)
+        SSL_set_accept_state(conn.ssl)
+    end
+    while true
+        var r: long = 0
+        var e: long = 0
+        unsafe
+            r = long(SSL_do_handshake(conn.ssl))
+            if r != 1
+                e = long(SSL_get_error(conn.ssl, i32(r)))
+            end
+        end
+        if r != 1 and e != SSL_ERROR_WANT_READ and e != SSL_ERROR_WANT_WRITE
+            let why = last_error("the handshake was refused")
+            release(ref conn)
+            return error(errors.Io, "TLS handshake failed: {why}")
+        end
+        try await flush(conn)
+        if r == 1
+            break
+        end
+        if e == SSL_ERROR_WANT_READ
+            let alive = try await feed(conn)
+            if not alive
+                release(ref conn)
+                return error(errors.ConnectionReset, "TLS handshake failed: the connection was closed")
+            end
+        end
+    end
+    if config.alpn.len > 0
+        conn.proto = selected_protocol(conn)
+    end
+    return conn
+end
+
+// The protocol selected through ALPN, or empty text.
+func selected_protocol(conn: Conn) -> text
+    let out = sys.Scratch{}
+    unsafe
+        SSL_get0_alpn_selected(conn.ssl, &out.a, &out.b)
+    end
+    if out.a != 0 and out.b > 0
+        let name_ptr: *u8 = out.a
+        unsafe
+            return c.from_bytes(name_ptr, out.b)
+        end
+    end
+    return ""
+end
+
+// ---- buffered reading and writing ----
+
+// Reads a connection in pieces and hands it out by lines or bytes.
+#[shared]
+pub type Reader = record
+    pub conn: Conn
+    pub buf: bufio.InBuf
+    pub reads: long
+end
+
+// Collects writes and sends them in large pieces.
+#[shared]
+pub type Writer = record
+    pub conn: Conn
+    pub buf: bufio.OutBuf
+    pub writes: long
+end
+
+// A reader over this connection (the end of the data is the peer's close_notify; a connection
+// that ends without one makes `fill` fail).
+pub func (conn: Conn) reader() -> Reader
+    return Reader{ conn: conn, buf: bufio.input(), reads: 0 }
+end
+
+// A writer over this connection: `flush()` sends what has been collected.
+pub func (conn: Conn) writer() -> Writer
+    return Writer{ conn: conn, buf: bufio.output(), writes: 0 }
+end
+
+// Waits for more data; the peer's close_notify finishes the buffer.
+pub async func (r: Reader) fill() -> error
+    if r.buf.finished()
+        return
+    end
+    let s = try await r.conn.read(65536)
+    r.reads += 1
+    if s.len == 0
+        r.buf.finish()
+        return
+    end
+    r.buf.feed(s)
+    return
+end
+
+// The next line without its `\n` or `\r\n`, or the error `end of file`.
+pub async func (r: Reader) read_line() -> text or error
+    while not r.buf.has_line()
+        if r.buf.finished()
+            break
+        end
+        try await r.fill()
+    end
+    if not r.buf.has_line()
+        return error(errors.UnexpectedEof, "end of file")
+    end
+    return r.buf.take_line()
+end
+
+// Up to `max` bytes; empty text once the peer has closed the connection (close_notify).
+pub async func (r: Reader) read(max: int) -> text or error
+    if r.buf.unread() == 0
+        try await r.fill()
+    end
+    return r.buf.take(max)
+end
+
+// Everything until the peer closes the connection (close_notify).
+pub async func (r: Reader) read_all() -> text or error
+    while not r.buf.finished()
+        try await r.fill()
+    end
+    return r.buf.take_all()
+end
+
+// True when nothing is left to read (waits for data).
+pub async func (r: Reader) at_end() -> bool or error
+    if r.buf.unread() == 0 and not r.buf.finished()
+        try await r.fill()
+    end
+    return r.buf.unread() == 0
+end
+
+// Sends everything that is buffered.
+pub async func (w: Writer) drain() -> error
+    if w.buf.len() == 0
+        return
+    end
+    let data = w.buf.take()
+    try await w.conn.write(data)
+    w.writes += 1
+    return
+end
+
+// Adds `data` (sent once 64 KiB have gathered, or on `flush`).
+pub async func (w: Writer) write(data: text) -> error
+    w.buf.add(data)
+    if w.buf.len() >= 65536
+        try await w.drain()
+    end
+    return
+end
+
+// Adds `data` and a newline.
+pub async func (w: Writer) write_line(data: text) -> error
+    w.buf.add(data)
+    w.buf.add("\n")
+    if w.buf.len() >= 65536
+        try await w.drain()
+    end
+    return
+end
+
+// Sends whatever is buffered.
+pub async func (w: Writer) flush() -> error
+    try await w.drain()
+    return
+end
+
+// Sends whatever is buffered. The connection stays open: close it with `conn.close()`.
+pub async func (w: Writer) close() -> error
+    try await w.drain()
+    return
 end

@@ -1,0 +1,22 @@
+rapid reset: refused 101, goaway: 1
+rapid reset: handlers started 100, peak running 100, bounded: true
+rapid reset: running at the end 0
+50 resets: HEADERS 101 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+50 resets: DATA 101 3 '5 -' end
+ping flood: acks written 99 of 500, bounded: true
+ping flood: GOAWAY ENHANCE_YOUR_CALM last=0
+settings flood: acks written 100, bounded: true
+settings flood: goaway 1
+reading peer: 300 acks, goaway 0
+empty data within limit: HEADERS 1 :status=200 content-type=text/plain; charset=utf-8 content-length=5
+empty data within limit: DATA 1 5 'got 3' end
+empty data flood: GOAWAY ENHANCE_YOUR_CALM last=1
+continuation flood: GOAWAY ENHANCE_YOUR_CALM last=1
+32 continuations: GOAWAY COMPRESSION_ERROR last=1
+block above the bound: GOAWAY ENHANCE_YOUR_CALM last=1
+block above the bound (small max_head): GOAWAY ENHANCE_YOUR_CALM last=1
+split block: HEADERS 1 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+split block: DATA 1 3 '9 -' end
+self-dependent HEADERS: RST 1 PROTOCOL_ERROR
+after the self-dependent HEADERS: HEADERS 3 :status=200 content-type=text/plain; charset=utf-8 content-length=3
+after the self-dependent HEADERS: DATA 3 3 '2 -' end

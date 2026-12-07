@@ -47,7 +47,7 @@
 
   <main id="content">
     <h1>Examples: Web &amp; AI</h1>
-    <p>A REST API, reading and writing your own types with JSON, and a web server with an HTML template and client. See <a href="examples.html">all examples</a>, <a href="stdlib.html#web">the web library</a> or <a href="ai.html">AI</a>.</p>
+    <p>A REST API, reading and writing your own types with JSON, a web server with an HTML template and client, a login kept in a signed cookie, and a form with an upload. See <a href="examples.html">all examples</a>, <a href="stdlib.html#web">the web library</a> or <a href="ai.html">AI</a>.</p>
 
     <nav class="toc">
       <h2>On this page</h2>
@@ -55,6 +55,14 @@
         <li><a href="#rest-api">REST API</a></li>
         <li><a href="#json-example">json: read and write your own types</a></li>
         <li><a href="#web-example">web: a server, a template and the client</a></li>
+        <li><a href="#web-login-example">web: a login with a signed cookie</a></li>
+        <li><a href="#web-upload-example">web: a form with an upload</a></li>
+        <li><a href="#web-events-example">web: server-sent events</a></li>
+        <li><a href="#web-files-example">web: sending files with ranges</a></li>
+        <li><a href="#web-upload-stream-example">web: a streamed upload</a></li>
+        <li><a href="#web-chat-example">web: a chat room over WebSocket</a></li>
+        <li><a href="#web-https-example">web: an HTTPS server</a></li>
+        <li><a href="#web-h2-example">web: HTTP/2</a></li>
       </ul>
     </nav>
 
@@ -233,6 +241,505 @@
     <span class="kw">return</span>
 <span class="kw">end</span></code></pre>
       <p>The program starts a server on a free port in the background (<code>app.start()</code> returns at once; <code>app.run()</code> would serve until the program ends), asks it for a page with <code>web.get</code> and prints the reply. The page comes from an <code>html</code> block: markup with <code>{expression}</code> holes and <code>@for</code>, <code>@if</code>, <code>@else</code>, <code>@end</code> lines. Every value is escaped, which is why the user name <code>&lt;b&gt;Ana&lt;/b&gt;</code> and the item <code>&lt;laptop&gt;</code> come out as text. The block yields a <code>web.Safe</code>, so one template can be placed inside another without being escaped twice.</p>
+    </section>
+
+    <section id="web-login-example">
+      <h2>web: a login with a signed cookie</h2>
+      <div class="file-label">examples/web_login.zila</div>
+      <pre><code><span class="cm">// Cookies on `use web`: a login that keeps the user in a signed cookie, and a client with a jar.</span>
+<span class="cm">//</span>
+<span class="cm">//   zila examples/web_login.zila -o web_login.exe</span>
+<span class="cm">//</span>
+<span class="cm">// `web.sign_cookie` adds an HMAC-SHA-256 to the value, so a browser (or this client) cannot change</span>
+<span class="cm">// it: `req.signed_cookie` gives `nil` for a cookie that was tampered with. The client keeps the</span>
+<span class="cm">// cookie in a jar, sends it back on the redirect and on later requests, and drops it when the</span>
+<span class="cm">// server expires it.</span>
+
+<span class="kw">package</span> main
+
+<span class="kw">use</span> web
+
+<span class="kw">let</span> secret = <span class="str">"change-me-in-production"</span>
+
+<span class="kw">func</span> main() -&gt; error
+    <span class="kw">var</span> app = web.server(port: 0)
+    app.post(<span class="str">"/login"</span>, <span class="kw">func</span>(req)
+        <span class="kw">let</span> signed = <span class="kw">try</span> web.sign_cookie(secret, <span class="kw">try</span> web.cookie(<span class="str">"user"</span>, <span class="str">"ana"</span>))
+        <span class="kw">return</span> web.redirect(<span class="str">"/home"</span>).with_cookie(signed)
+    <span class="kw">end</span>)
+    app.get(<span class="str">"/home"</span>, <span class="kw">func</span>(req)
+        <span class="kw">let</span> user = req.signed_cookie(secret, <span class="str">"user"</span>)
+        <span class="kw">if</span> user == <span class="kw">nil</span>
+            <span class="kw">return</span> web.text(401, <span class="str">"please log in"</span>)
+        <span class="kw">end</span>
+        <span class="kw">return</span> web.text(200, <span class="str">"hello {user ?? "stranger"}"</span>)
+    <span class="kw">end</span>)
+    app.post(<span class="str">"/logout"</span>, <span class="kw">func</span>(req)
+        <span class="kw">return</span> web.text(200, <span class="str">"bye"</span>).with_cookie(<span class="kw">try</span> web.expire_cookie(<span class="str">"user"</span>))
+    <span class="kw">end</span>)
+    <span class="kw">let</span> running = <span class="kw">try</span> app.start()
+    <span class="kw">let</span> base = <span class="str">"http://127.0.0.1:{running.port}"</span>
+
+    <span class="kw">let</span> none: Map&lt;text, text&gt; = {}
+    <span class="kw">var</span> opts = web.client_options()
+    opts.jar = web.jar()
+    <span class="kw">let</span> login = <span class="kw">try</span> web.request_with(opts, web.Post, base + <span class="str">"/login"</span>, none, <span class="str">""</span>)
+    print(<span class="str">"login: {login.status} {login.body}"</span>)
+    <span class="kw">let</span> home = <span class="kw">try</span> web.request_with(opts, web.Get, base + <span class="str">"/home"</span>, none, <span class="str">""</span>)
+    print(<span class="str">"home: {home.status} {home.body}"</span>)
+    <span class="kw">let</span> logout = <span class="kw">try</span> web.request_with(opts, web.Post, base + <span class="str">"/logout"</span>, none, <span class="str">""</span>)
+    print(<span class="str">"logout: {logout.status} {logout.cookies.len} Set-Cookie line"</span>)
+    <span class="kw">let</span> again = <span class="kw">try</span> web.request_with(opts, web.Get, base + <span class="str">"/home"</span>, none, <span class="str">""</span>)
+    print(<span class="str">"after logout: {again.status} {again.body}"</span>)
+    <span class="kw">let</span> anonymous = <span class="kw">try</span> web.get(base + <span class="str">"/home"</span>)
+    print(<span class="str">"no jar: {anonymous.status}"</span>)
+    running.stop()
+    <span class="kw">return</span>
+<span class="kw">end</span></code></pre>
+      <p><code>web.cookie(name, value)</code> checks the name and the value (a value that could split the header is an <code>InvalidInput</code> error) and gives the safe defaults: <code>Path=/</code>, <code>HttpOnly</code>, <code>SameSite=Lax</code>. <code>web.sign_cookie(secret, c)</code> appends an HMAC-SHA-256 of <code>name=value</code> to the value, so the browser can read the cookie but cannot change it or move it to another name; <code>req.signed_cookie(secret, name)</code> gives the value back, or <code>nil</code> for a missing or forged cookie. The client side keeps what the server sets in a jar (<code>opts.jar = web.jar()</code>) and sends it again on later requests and on redirects; <code>web.expire_cookie</code> makes both a browser and the jar forget it. See <a href="stdlib.html#web">the web library</a>.</p>
+    </section>
+
+    <section id="web-upload-example">
+      <h2>web: a form with an upload</h2>
+      <div class="file-label">examples/web_upload.zila</div>
+      <pre><code><span class="cm">// Forms and uploads on `use web`: a handler that reads a multipart form, and a client that posts one.</span>
+<span class="cm">//</span>
+<span class="cm">//   zila examples/web_upload.zila -o web_upload.exe</span>
+<span class="cm">//</span>
+<span class="cm">// `web.read_form` understands `application/x-www-form-urlencoded` and `multipart/form-data` and</span>
+<span class="cm">// answers 415 for anything else. The file name it gives is safe to join to a directory (no path,</span>
+<span class="cm">// no control characters); `raw_filename` is what the client sent. A body with more than</span>
+<span class="cm">// `max_parts` parts or a text field over `max_field` bytes is a 413. `web.multipart` builds the</span>
+<span class="cm">// body for the client side.</span>
+
+<span class="kw">package</span> main
+
+<span class="kw">use</span> web
+
+<span class="kw">func</span> main() -&gt; error
+    <span class="kw">var</span> app = web.server(port: 0)
+    app.max_parts = 16
+    app.post(<span class="str">"/upload"</span>, <span class="kw">func</span>(req)
+        <span class="kw">let</span> form = <span class="kw">try</span> web.read_form(req)
+        <span class="kw">let</span> doc = form.file(<span class="str">"doc"</span>)
+        <span class="kw">if</span> doc == <span class="kw">nil</span>
+            <span class="kw">return</span> web.text(400, <span class="str">"send a file named doc"</span>)
+        <span class="kw">end</span>
+        <span class="kw">let</span> f = doc ?? web.FormFile { name: <span class="str">""</span>, filename: <span class="str">""</span>, raw_filename: <span class="str">""</span>, content_type: <span class="str">""</span>, data: <span class="str">""</span> }
+        <span class="kw">return</span> web.text(200, <span class="str">"{form.value("title") ?? "untitled"}: {f.filename} ({f.content_type}, {f.data.len} bytes)"</span>)
+    <span class="kw">end</span>)
+    <span class="kw">let</span> running = <span class="kw">try</span> app.start()
+    <span class="kw">let</span> url = <span class="str">"http://127.0.0.1:{running.port}/upload"</span>
+
+    <span class="kw">let</span> body = <span class="kw">try</span> web.multipart([
+            web.field(<span class="str">"title"</span>, <span class="str">"Report"</span>),
+            web.upload(<span class="str">"doc"</span>, <span class="str">"../../report.txt"</span>, <span class="str">"hello, upload"</span>, <span class="str">"text/plain"</span>)
+        ])
+    <span class="kw">var</span> headers: Map&lt;text, text&gt; = {}
+    headers[<span class="str">"Content-Type"</span>] = body.content_type
+    <span class="kw">let</span> sent = <span class="kw">try</span> web.request(web.Post, url, headers, body.body)
+    print(<span class="str">"multipart: {sent.status} {sent.body}"</span>)
+
+    <span class="kw">var</span> plain: Map&lt;text, text&gt; = {}
+    plain[<span class="str">"title"</span>] = <span class="str">"no file"</span>
+    headers[<span class="str">"Content-Type"</span>] = <span class="str">"application/x-www-form-urlencoded"</span>
+    <span class="kw">let</span> urlencoded = <span class="kw">try</span> web.request(web.Post, url, headers, web.form_text(plain))
+    print(<span class="str">"urlencoded: {urlencoded.status} {urlencoded.body}"</span>)
+
+    <span class="kw">let</span> wrong = <span class="kw">try</span> web.post(url, <span class="str">"title=x"</span>)
+    print(<span class="str">"text/plain: {wrong.status}"</span>)
+    running.stop()
+    <span class="kw">return</span>
+<span class="kw">end</span></code></pre>
+      <p><code>web.read_form(req)</code> turns an urlencoded or multipart body into a <code>Form</code>: <code>form.value(name)</code> and <code>form.file(name)</code> give the first one or <code>nil</code>, <code>form.values(name)</code> and <code>form.files(name)</code> all of them. The name in <code>filename</code> is reduced to its last component, so the <code>../../report.txt</code> that this client sends arrives as <code>report.txt</code> (the original stays in <code>raw_filename</code>). A wrong <code>Content-Type</code> is a <code>415</code>, a body that does not parse a <code>400</code>, and more parts than <code>app.max_parts</code> a <code>413</code>. <code>web.multipart(parts)</code> and <code>web.form_text(map)</code> build the bodies on the client side. See <a href="stdlib.html#web-forms">the web library</a>.</p>
+
+    <section id="web-events-example">
+      <h2>web: server-sent events</h2>
+      <div class="file-label">examples/web_events.zila</div>
+      <pre><code><span class="cm">// Server-sent events on `use web`: a handler that streams events as they happen, and a client that</span>
+<span class="cm">// reads them as they arrive.</span>
+<span class="cm">//</span>
+<span class="cm">//   zila examples/web_events.zila -o web_events.exe</span>
+<span class="cm">//</span>
+<span class="cm">// `web.sse(producer)` answers with `text/event-stream` and gives the producer an `EventWriter`.</span>
+<span class="cm">// Each event is sent at once (it is one chunk of a chunked response), so the client sees it when</span>
+<span class="cm">// it is written, not when the handler is done. A browser that reconnects sends `Last-Event-ID`,</span>
+<span class="cm">// which `req.last_event_id()` gives back: this handler starts after that number. `web.get_stream`</span>
+<span class="cm">// and `web.request_stream` return as soon as the head has arrived, with a reader for the body.</span>
+
+<span class="kw">package</span> main
+
+<span class="kw">use</span> web
+<span class="kw">use</span> text
+
+<span class="kw">func</span> main() -&gt; error
+    <span class="kw">var</span> app = web.server(port: 0)
+    app.get(<span class="str">"/ticks"</span>, <span class="kw">func</span>(req)
+        <span class="kw">var</span> last = 0
+        <span class="kw">match</span> text.parse_int(req.last_event_id() ?? <span class="str">"0"</span>)
+            ok(n) -&gt; last = n
+            err(e) -&gt; last = 0
+        <span class="kw">end</span>
+        <span class="kw">let</span> first = last + 1
+        <span class="kw">let</span> after = last + 4
+        <span class="kw">return</span> web.sse(<span class="kw">func</span>(ev)
+            <span class="kw">for</span> i <span class="kw">in</span> first..after
+                <span class="kw">try</span> ev.id(<span class="str">"{i}"</span>)
+                <span class="kw">try</span> ev.named(<span class="str">"tick"</span>, <span class="str">"number {i}"</span>)
+                <span class="kw">await</span> sleep(100)
+            <span class="kw">end</span>
+            <span class="kw">return</span>
+        <span class="kw">end</span>)
+    <span class="kw">end</span>)
+    <span class="kw">let</span> running = <span class="kw">try</span> app.start()
+    <span class="kw">let</span> url = <span class="str">"http://127.0.0.1:{running.port}/ticks"</span>
+
+    <span class="kw">let</span> res = <span class="kw">try</span> web.get_stream(url)
+    print(<span class="str">"{res.status} {res.header("Content-Type") ?? "-"}"</span>)
+    <span class="kw">while</span> <span class="kw">true</span>
+        <span class="kw">let</span> piece = <span class="kw">try</span> res.reader.read(4096)
+        <span class="kw">if</span> piece.len == 0
+            <span class="kw">break</span>
+        <span class="kw">end</span>
+        print(<span class="str">"got: {text.replace(text.trim(piece), "\n", " | ")}"</span>)
+    <span class="kw">end</span>
+
+    <span class="cm">// a client that comes back after event 3 asks for the rest</span>
+    <span class="kw">var</span> headers: Map&lt;text, text&gt; = {}
+    headers[<span class="str">"Last-Event-ID"</span>] = <span class="str">"3"</span>
+    <span class="kw">let</span> again = <span class="kw">try</span> web.request_stream(web.client_options(), web.Get, url, headers, <span class="str">""</span>)
+    <span class="kw">let</span> rest = <span class="kw">try</span> again.reader.read_all(65536)
+    print(<span class="str">"after 3: {text.replace(text.trim(rest), "\n", " | ")}"</span>)
+    running.stop()
+    <span class="kw">return</span>
+<span class="kw">end</span></code></pre>
+      <p><code>web.sse(producer)</code> streams events as they are written: each <code>ev.named</code> or <code>ev.id</code> is one chunk the client receives at once, and a client that reconnects with <code>Last-Event-ID</code> (here set by hand) tells the handler where to continue. <code>web.get_stream</code> and <code>web.request_stream</code> return when the head arrives, with a <code>reader</code> whose <code>read</code> gives each piece as it comes and empty text at the end. See <a href="stdlib.html#web-streaming">Streaming</a> in the web library.</p>
+    </section>
+
+    <section id="web-files-example">
+      <h2>web: sending files with ranges</h2>
+      <div class="file-label">examples/web_files.zila</div>
+      <pre><code><span class="cm">// Sending files on `use web`: `web.send_file` streams a file with `Content-Length`, a type from</span>
+<span class="cm">// its extension and support for `Range` requests (resumable downloads, media players).</span>
+<span class="cm">//</span>
+<span class="cm">//   zila examples/web_files.zila -o web_files.exe</span>
+<span class="cm">//</span>
+<span class="cm">// The file is read in 64 KiB pieces, never whole. `web.safe_join(root, path)` joins a path from a</span>
+<span class="cm">// request to a directory and refuses what would leave it (`..`, absolute paths, drive letters).</span>
+<span class="cm">// This program writes a small file next to itself, serves it and asks for all of it, for a range</span>
+<span class="cm">// and for a path that tries to climb out of the directory.</span>
+
+<span class="kw">package</span> main
+
+<span class="kw">use</span> web
+<span class="kw">use</span> fs
+
+<span class="kw">func</span> main() -&gt; error
+    <span class="kw">try</span> <span class="kw">await</span> fs.write(<span class="str">"web_files_demo.txt"</span>, <span class="str">"0123456789abcdefghij"</span>)
+    <span class="kw">var</span> app = web.server(port: 0)
+    app.get(<span class="str">"/files/*path"</span>, <span class="kw">func</span>(req)
+        <span class="kw">let</span> path = <span class="kw">try</span> web.safe_join(<span class="str">"."</span>, req.param(<span class="str">"path"</span>) ?? <span class="str">""</span>)
+        <span class="kw">return</span> <span class="kw">try</span> web.send_file(req, path)
+    <span class="kw">end</span>)
+    <span class="kw">let</span> running = <span class="kw">try</span> app.start()
+    <span class="kw">let</span> base = <span class="str">"http://127.0.0.1:{running.port}/files/"</span>
+
+    <span class="kw">let</span> whole = <span class="kw">try</span> web.get(base + <span class="str">"web_files_demo.txt"</span>)
+    print(<span class="str">"whole: {whole.status} {whole.header("Content-Type") ?? "-"} {whole.header("Content-Length") ?? "-"} {whole.body}"</span>)
+
+    <span class="kw">var</span> range: Map&lt;text, text&gt; = {}
+    range[<span class="str">"Range"</span>] = <span class="str">"bytes=10-14"</span>
+    <span class="kw">let</span> part = <span class="kw">try</span> web.request(web.Get, base + <span class="str">"web_files_demo.txt"</span>, range, <span class="str">""</span>)
+    print(<span class="str">"range: {part.status} {part.header("Content-Range") ?? "-"} {part.body}"</span>)
+
+    range[<span class="str">"Range"</span>] = <span class="str">"bytes=100-"</span>
+    <span class="kw">let</span> past = <span class="kw">try</span> web.request(web.Get, base + <span class="str">"web_files_demo.txt"</span>, range, <span class="str">""</span>)
+    print(<span class="str">"past the end: {past.status} {past.header("Content-Range") ?? "-"}"</span>)
+
+    <span class="kw">let</span> missing = <span class="kw">try</span> web.get(base + <span class="str">"nothing.txt"</span>)
+    print(<span class="str">"missing: {missing.status}"</span>)
+    <span class="kw">let</span> climb = <span class="kw">try</span> web.get(base + <span class="str">"..%2Fsecret.txt"</span>)
+    print(<span class="str">"climbing out: {climb.status}"</span>)
+    running.stop()
+    <span class="kw">try</span> <span class="kw">await</span> fs.remove(<span class="str">"web_files_demo.txt"</span>)
+    <span class="kw">return</span>
+<span class="kw">end</span></code></pre>
+      <p><code>web.send_file(req, path)</code> streams the file with its <code>Content-Length</code> and a type from the extension; a <code>Range</code> header gets <code>206</code> and <code>Content-Range</code>, one past the end <code>416</code>. <code>web.safe_join</code> turns the path of the request into a path under a directory and refuses one that climbs out of it, so the last request is a <code>400</code> and never reads <code>secret.txt</code> next to the program. See <a href="stdlib.html#web-streaming">Streaming</a>.</p>
+    </section>
+
+    <section id="web-upload-stream-example">
+      <h2>web: a streamed upload</h2>
+      <div class="file-label">examples/web_upload_stream.zila</div>
+      <pre><code><span class="cm">// Streamed uploads on `use web`: a route that does not buffer the request body.</span>
+<span class="cm">//</span>
+<span class="cm">//   zila examples/web_upload_stream.zila -o web_upload_stream.exe</span>
+<span class="cm">//</span>
+<span class="cm">// A route registered with `post_stream` runs its handler as soon as the head has arrived and reads</span>
+<span class="cm">// the body through `req.body_reader()` in pieces, so the body can be larger than `max_body` and</span>
+<span class="cm">// memory use does not depend on its size (`max_stream_body` is its limit). `web.save_form` reads</span>
+<span class="cm">// a `multipart/form-data` upload that way and writes each file to a directory as it arrives,</span>
+<span class="cm">// under a random name: the client's name is only reported (`filename`, cleaned). When anything</span>
+<span class="cm">// fails, the files already written are deleted. This program saves into the current directory and</span>
+<span class="cm">// removes the file at the end.</span>
+
+<span class="kw">package</span> main
+
+<span class="kw">use</span> web
+<span class="kw">use</span> text
+<span class="kw">use</span> fs
+
+<span class="kw">func</span> main() -&gt; error
+    <span class="kw">var</span> app = web.server(port: 0)
+    app.post_stream(<span class="str">"/count"</span>, <span class="kw">func</span>(req)
+        <span class="kw">var</span> n = 0
+        <span class="kw">let</span> body = req.body_reader()
+        <span class="kw">while</span> <span class="kw">true</span>
+            <span class="kw">let</span> piece = <span class="kw">try</span> body.read(65536)
+            <span class="kw">if</span> piece.len == 0
+                <span class="kw">break</span>
+            <span class="kw">end</span>
+            n += piece.len
+        <span class="kw">end</span>
+        <span class="kw">return</span> web.text(200, <span class="str">"{n} bytes counted, never kept"</span>)
+    <span class="kw">end</span>)
+    app.post_stream(<span class="str">"/upload"</span>, <span class="kw">func</span>(req)
+        <span class="kw">var</span> limits = web.save_options()
+        limits.max_file = 10000000
+        <span class="kw">let</span> form = <span class="kw">try</span> web.save_form(req, <span class="str">"."</span>, limits)
+        <span class="kw">let</span> doc = form.file(<span class="str">"doc"</span>) ?? web.FormFile { name: <span class="str">""</span>, filename: <span class="str">""</span>, raw_filename: <span class="str">""</span>, content_type: <span class="str">""</span>, data: <span class="str">""</span>, path: <span class="str">""</span>, size: 0 }
+        <span class="kw">if</span> doc.path.len &gt; 0
+            <span class="kw">try</span> <span class="kw">await</span> fs.remove(doc.path)
+        <span class="kw">end</span>
+        <span class="kw">return</span> web.text(200, <span class="str">"{form.value("title") ?? "untitled"}: {doc.filename}, {doc.size} bytes saved"</span>)
+    <span class="kw">end</span>)
+    <span class="kw">let</span> running = <span class="kw">try</span> app.start()
+    <span class="kw">let</span> base = <span class="str">"http://127.0.0.1:{running.port}"</span>
+
+    <span class="kw">let</span> counted = <span class="kw">try</span> web.post(base + <span class="str">"/count"</span>, text.repeat(<span class="str">"x"</span>, 3000000))
+    print(<span class="str">"{counted.status} {counted.body}"</span>)
+
+    <span class="kw">let</span> body = <span class="kw">try</span> web.multipart([
+            web.field(<span class="str">"title"</span>, <span class="str">"Big one"</span>),
+            web.upload(<span class="str">"doc"</span>, <span class="str">"../../big.bin"</span>, text.repeat(<span class="str">"0123456789"</span>, 100000), <span class="str">"application/octet-stream"</span>)
+        ])
+    <span class="kw">var</span> headers: Map&lt;text, text&gt; = {}
+    headers[<span class="str">"Content-Type"</span>] = body.content_type
+    <span class="kw">let</span> saved = <span class="kw">try</span> web.request(web.Post, base + <span class="str">"/upload"</span>, headers, body.body)
+    print(<span class="str">"{saved.status} {saved.body}"</span>)
+
+    <span class="kw">let</span> wrong = <span class="kw">try</span> web.post(base + <span class="str">"/upload"</span>, <span class="str">"not a form"</span>)
+    print(<span class="str">"not multipart: {wrong.status}"</span>)
+    running.stop()
+    <span class="kw">return</span>
+<span class="kw">end</span></code></pre>
+      <p>A route registered with <code>post_stream</code> does not buffer its body: <code>/count</code> reads 3 MB in pieces of 64 KiB and keeps none of it, and <code>web.save_form</code> writes the uploaded file to disk while it arrives, under a random name (the client's <code>../../big.bin</code> is only reported, cleaned, as <code>big.bin</code>). A body that is not a multipart form is a <code>415</code>. See <a href="stdlib.html#web-streaming">Streaming</a>.</p>
+    </section>
+
+    <section id="web-chat-example">
+      <h2>web: a chat room over WebSocket</h2>
+      <div class="file-label">examples/web_chat.zila</div>
+      <pre><code><span class="cm">// A chat room on `use web`: WebSocket connections that broadcast to each other through channels.</span>
+<span class="cm">//</span>
+<span class="cm">//   zila examples/web_chat.zila -o web_chat.exe</span>
+<span class="cm">//</span>
+<span class="cm">// `app.websocket(pattern, handler)` upgrades a GET: the handler receives the handshake request and</span>
+<span class="cm">// a `Socket` and owns the connection until it returns. It checks the `Origin` header for you (only</span>
+<span class="cm">// pages served from the same host may connect; `websocket_with` takes a list of other origins).</span>
+<span class="cm">// Each connection has an inbox, a channel; one task sends what arrives in it with `send_text`</span>
+<span class="cm">// while the handler waits in `recv`, which is safe because sends from several tasks never</span>
+<span class="cm">// interleave. This program also opens two clients with `web.connect_ws` to show a conversation;</span>
+<span class="cm">// to chat from a browser, serve forever (`app.run()`) and open the page at `/`.</span>
+
+<span class="kw">package</span> main
+
+<span class="kw">use</span> web
+<span class="kw">use</span> task
+<span class="kw">use</span> text
+
+<span class="kw">type</span> Peer = <span class="kw">record</span>
+    id: int
+    inbox: Channel&lt;text&gt;
+<span class="kw">end</span>
+
+<span class="kw">var</span> peers: []Peer = []
+<span class="kw">var</span> next_id = 1
+
+<span class="kw">func</span> broadcast(line: text)
+    <span class="kw">for</span> p <span class="kw">in</span> peers
+        p.inbox.send(line)
+    <span class="kw">end</span>
+<span class="kw">end</span>
+
+<span class="kw">func</span> leave(id: int)
+    <span class="kw">var</span> rest: []Peer = []
+    <span class="kw">for</span> p <span class="kw">in</span> peers
+        <span class="kw">if</span> p.id == id
+            p.inbox.close()
+        <span class="kw">else</span>
+            rest.add(p)
+        <span class="kw">end</span>
+    <span class="kw">end</span>
+    peers = rest
+<span class="kw">end</span>
+
+<span class="cm">// Sends what arrives in the inbox until it is closed (an empty line never travels).</span>
+<span class="kw">func</span> pump(s: web.Socket, inbox: Channel&lt;text&gt;)
+    <span class="kw">while</span> <span class="kw">true</span>
+        <span class="kw">let</span> line = inbox.receive()
+        <span class="kw">if</span> line.len == 0
+            <span class="kw">return</span>
+        <span class="kw">end</span>
+        <span class="kw">match</span> s.send_text(line)
+            ok -&gt; task.yield()
+            err(e) -&gt; <span class="kw">return</span>
+        <span class="kw">end</span>
+    <span class="kw">end</span>
+<span class="kw">end</span>
+
+<span class="cm">// Prints the next message a client receives.</span>
+<span class="kw">func</span> say(who: text, s: web.Socket) -&gt; error
+    <span class="kw">let</span> m = <span class="kw">try</span> s.recv()
+    print(<span class="str">"{who} sees: {m.data}"</span>)
+    <span class="kw">return</span>
+<span class="kw">end</span>
+
+<span class="kw">let</span> PAGE = <span class="str">"&lt;!doctype html&gt;&lt;title&gt;zila chat&lt;/title&gt;&lt;ul id=log&gt;&lt;/ul&gt;&lt;form id=f&gt;&lt;input id=m autofocus&gt; &lt;button&gt;send&lt;/button&gt;&lt;/form&gt;&lt;script&gt;var who = prompt('name?') || 'guest'; var ws = new WebSocket((location.protocol == 'https:' ? 'wss://' : 'ws://') + location.host + '/chat?name=' + encodeURIComponent(who)); ws.onmessage = function(e) \{ var li = document.createElement('li'); li.textContent = e.data; log.appendChild(li); \}; f.onsubmit = function(ev) \{ ev.preventDefault(); ws.send(m.value); m.value = ''; \};&lt;/script&gt;"</span>
+
+<span class="kw">func</span> main() -&gt; error
+    <span class="kw">var</span> app = web.server(port: 0)
+    app.get(<span class="str">"/"</span>, <span class="kw">func</span>(req)
+        <span class="kw">return</span> web.html_page(200, web.raw(PAGE))
+    <span class="kw">end</span>)
+    app.websocket(<span class="str">"/chat"</span>, <span class="kw">func</span>(req, s)
+        <span class="kw">let</span> name = req.query_param(<span class="str">"name"</span>) ?? <span class="str">"guest"</span>
+        <span class="kw">let</span> me = Peer { id: next_id, inbox: channel(text) }
+        next_id += 1
+        peers.add(me)
+        <span class="kw">spawn</span> pump(s, me.inbox)
+        broadcast(<span class="str">"{name} joined"</span>)
+        <span class="kw">while</span> <span class="kw">true</span>
+            <span class="kw">match</span> s.recv()
+                ok(m) -&gt; broadcast(<span class="str">"{name}: {m.data}"</span>)
+                err(e) -&gt; <span class="kw">break</span>
+            <span class="kw">end</span>
+        <span class="kw">end</span>
+        leave(me.id)
+        broadcast(<span class="str">"{name} left"</span>)
+        <span class="kw">return</span>
+    <span class="kw">end</span>)
+    <span class="kw">let</span> running = <span class="kw">try</span> app.start()
+    <span class="kw">let</span> url = <span class="str">"ws://127.0.0.1:{running.port}/chat"</span>
+
+    <span class="kw">let</span> alice = <span class="kw">try</span> web.connect_ws(url + <span class="str">"?name=alice"</span>, web.socket_options())
+    <span class="kw">try</span> say(<span class="str">"alice"</span>, alice)
+    <span class="kw">let</span> bob = <span class="kw">try</span> web.connect_ws(url + <span class="str">"?name=bob"</span>, web.socket_options())
+    <span class="kw">try</span> say(<span class="str">"alice"</span>, alice)
+    <span class="kw">try</span> say(<span class="str">"bob"</span>, bob)
+
+    <span class="kw">try</span> alice.send_text(<span class="str">"hello"</span>)
+    <span class="kw">try</span> say(<span class="str">"alice"</span>, alice)
+    <span class="kw">try</span> say(<span class="str">"bob"</span>, bob)
+
+    <span class="kw">try</span> bob.close(1000, <span class="str">"bye"</span>)
+    <span class="kw">try</span> say(<span class="str">"alice"</span>, alice)
+    <span class="kw">try</span> alice.close(1000, <span class="str">"bye"</span>)
+    running.stop()
+    <span class="kw">return</span>
+<span class="kw">end</span></code></pre>
+      <p><code>app.websocket("/chat", h)</code> upgrades a <code>GET</code>; the handler owns the connection, reads with <code>s.recv()</code> and sends with <code>s.send_text</code>. Each connection has an inbox (a channel) and a task that sends what arrives in it while the handler waits in <code>recv</code>: sends from several tasks never interleave, which is what makes a broadcast this short. The <code>Origin</code> header is checked by default, so only pages served from the same host can connect (<code>app.websocket_with</code> takes a list of other origins). The program opens two clients with <code>web.connect_ws</code> and prints what each sees; for a browser, serve with <code>app.run()</code> and open <code>/</code>, whose page holds the JavaScript. See <a href="stdlib.html#web-websocket">WebSocket</a> in the web library.</p>
+    </section>
+
+    <section id="web-https-example">
+      <h2>web: an HTTPS server</h2>
+      <div class="file-label">examples/web_https.zila</div>
+      <pre><code><span class="cm">// An HTTPS server on `use web`: `app.tls` reads a PEM certificate chain and private key.</span>
+<span class="cm">//</span>
+<span class="cm">//   zila examples/web_https.zila -o web_https.exe</span>
+<span class="cm">//   set TLS_CERT=tests\data\tls\server.pem</span>
+<span class="cm">//   set TLS_KEY=tests\data\tls\server.key</span>
+<span class="cm">//   web_https.exe                       (then: curl --cacert tests/data/tls/ca.pem https://localhost:8443/)</span>
+<span class="cm">//</span>
+<span class="cm">// The paths come from the environment variables `TLS_CERT` and `TLS_KEY` (a Zila Lang program has</span>
+<span class="cm">// no command-line arguments yet). `app.tls` returns an error when a file is missing, the key does</span>
+<span class="cm">// not match the certificate or the certificate has expired, so a bad setup stops the program at</span>
+<span class="cm">// startup. The handshake of every connection runs in its own task under `read_timeout`; a client</span>
+<span class="cm">// that sends plain HTTP to the port is disconnected. `req.secure` is true for every request here.</span>
+<span class="cm">// The files under tests/data/tls are public test keys: never use them for anything real.</span>
+
+<span class="kw">package</span> main
+
+<span class="kw">use</span> web
+<span class="kw">use</span> sys
+<span class="kw">use</span> errors
+
+<span class="kw">func</span> main() -&gt; error
+    <span class="kw">let</span> cert = sys.env(<span class="str">"TLS_CERT"</span>) ?? <span class="str">""</span>
+    <span class="kw">let</span> key = sys.env(<span class="str">"TLS_KEY"</span>) ?? <span class="str">""</span>
+    <span class="kw">if</span> cert.len == 0 <span class="kw">or</span> key.len == 0
+        <span class="kw">return</span> error(errors.InvalidInput, <span class="str">"set TLS_CERT and TLS_KEY to the PEM certificate chain and private key"</span>)
+    <span class="kw">end</span>
+    <span class="kw">var</span> app = web.server(port: 8443)
+    <span class="kw">try</span> app.tls(cert, key)
+    app.get(<span class="str">"/"</span>, <span class="kw">func</span>(req)
+        <span class="kw">return</span> web.text(200, <span class="str">"hello, secure: {req.secure}"</span>)
+    <span class="kw">end</span>)
+    print(<span class="str">"listening on https://localhost:8443/"</span>)
+    <span class="kw">return</span> app.run()
+<span class="kw">end</span></code></pre>
+      <p><code>app.tls(cert_file, key_file)</code> loads a PEM certificate chain (leaf first) and its private key (PKCS#8, PKCS#1 RSA or SEC1 EC) when it is called, so a wrong pair is an error at startup and not a failure of the first client. The server then speaks HTTPS: each connection&#39;s handshake runs in its own task under <code>read_timeout</code>, a client that sends plain HTTP is disconnected, and handlers see <code>req.secure</code> as <code>true</code>. A Zila Lang program has no command-line arguments yet, so the example takes the two paths from the environment. The files in <code>tests/data/tls</code> are public test keys.</p>
+    </section>
+    <section id="web-h2-example">
+      <h2>web: HTTP/2</h2>
+      <div class="file-label">examples/web_h2.zila</div>
+      <pre><code><span class="cm">// HTTP/2 on `use web`: a server with `app.tls` offers `h2` and `http/1.1` through ALPN, so a browser</span>
+<span class="cm">// or `curl --http2` gets HTTP/2 and every other client gets HTTP/1.1, with the same handlers.</span>
+<span class="cm">//</span>
+<span class="cm">//   zila examples/web_h2.zila -o web_h2.exe</span>
+<span class="cm">//   set TLS_CERT=tests\data\tls\server.pem</span>
+<span class="cm">//   set TLS_KEY=tests\data\tls\server.key</span>
+<span class="cm">//   web_h2.exe          (then: curl --http2 --cacert tests/data/tls/ca.pem https://localhost:8443/)</span>
+<span class="cm">//</span>
+<span class="cm">// The paths come from the environment variables `TLS_CERT` and `TLS_KEY`, as in web_https.zila.</span>
+<span class="cm">// Nothing in the handlers is specific to HTTP/2: `req.version` says which protocol the request</span>
+<span class="cm">// came in on (`HTTP/2` or `HTTP/1.1`). A browser multiplexes its requests over one connection, up</span>
+<span class="cm">// to `max_streams` at a time, each in its own task, and a streamed response (`/ticks`) is a series</span>
+<span class="cm">// of DATA frames that flow control keeps within what the client can take. `app.http2 = false` turns</span>
+<span class="cm">// HTTP/2 off; `app.stop_grace` is how long `stop()` lets running streams finish. The files under</span>
+<span class="cm">// tests/data/tls are public test keys: never use them for anything real.</span>
+
+<span class="kw">package</span> main
+
+<span class="kw">use</span> web
+<span class="kw">use</span> sys
+<span class="kw">use</span> errors
+
+<span class="kw">func</span> main() -&gt; error
+    <span class="kw">let</span> cert = sys.env(<span class="str">"TLS_CERT"</span>) ?? <span class="str">""</span>
+    <span class="kw">let</span> key = sys.env(<span class="str">"TLS_KEY"</span>) ?? <span class="str">""</span>
+    <span class="kw">if</span> cert.len == 0 <span class="kw">or</span> key.len == 0
+        <span class="kw">return</span> error(errors.InvalidInput, <span class="str">"set TLS_CERT and TLS_KEY to the PEM certificate chain and private key"</span>)
+    <span class="kw">end</span>
+    <span class="kw">var</span> app = web.server(port: 8443)
+    app.max_streams = 100
+    app.stop_grace = 5000
+    <span class="kw">try</span> app.tls(cert, key)
+    app.get(<span class="str">"/"</span>, <span class="kw">func</span>(req)
+        <span class="kw">return</span> web.text(200, <span class="str">"hello over {req.version}"</span>)
+    <span class="kw">end</span>)
+    app.get(<span class="str">"/ticks"</span>, <span class="kw">func</span>(req)
+        <span class="kw">return</span> web.stream(200, <span class="str">"text/plain"</span>, <span class="kw">func</span>(w)
+            <span class="kw">for</span> i <span class="kw">in</span> 1..6
+                <span class="kw">try</span> w.write(<span class="str">"tick {i}\n"</span>)
+                <span class="kw">await</span> sleep(200)
+            <span class="kw">end</span>
+            <span class="kw">return</span>
+        <span class="kw">end</span>)
+    <span class="kw">end</span>)
+    print(<span class="str">"listening on https://localhost:8443/ (HTTP/2 and HTTP/1.1)"</span>)
+    <span class="kw">return</span> app.run()
+<span class="kw">end</span></code></pre>
+      <p>A server with <code>app.tls</code> offers <code>h2</code> and <code>http/1.1</code> through ALPN, so a browser or <code>curl --http2</code> gets HTTP/2 and any other client gets HTTP/1.1, with the same handlers: only <code>req.version</code> tells them apart. A connection carries up to <code>max_streams</code> streams at once, each in its own task, and the streamed <code>/ticks</code> response is a series of DATA frames kept within the client&#39;s flow-control windows. <code>app.http2 = false</code> turns HTTP/2 off and <code>app.stop_grace</code> sets how long <code>stop()</code> lets running streams finish. The program takes the certificate and key paths from the environment, like the HTTPS example; the files in <code>tests/data/tls</code> are public test keys. See <a href="stdlib.html#web-http2">the library reference</a>.</p>
+    </section>
     </section>
   </main>
 

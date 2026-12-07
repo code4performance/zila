@@ -25,14 +25,33 @@
 //   * `html ... end` is a block form (a comptime function of this library): markup with `{expr}`
 //     interpolation (escaped), `@for`, `@if`, `@else` and `@end` lines. It yields a `Safe`.
 //
-// Not covered: HTTP/2, WebSocket, TLS on the server side, compression, multipart forms, cookies,
-// streaming bodies. Bodies are whole texts bounded by `max_body` / `max_response`.
+// Cookies: `req.cookie(name)`, `res.with_cookie(web.cookie(...))`, signed cookies and a client jar.
+//
+// Forms: `web.read_form(req)` reads urlencoded and multipart bodies (files included) into a `Form`;
+// `web.multipart(parts)` and `web.form_text(map)` build them for the client.
+//
+// Streaming: `web.stream(status, type, producer)` and `web.sse(producer)` answer piece by piece (the
+// producer writes to a `Writer`), `web.send_file(req, path)` sends a file with `Range` support,
+// `app.post_stream(...)` routes give the handler the request body as a `BodyReader`
+// (`req.body_reader()`), `web.save_form(req, dir, opts)` writes an upload to disk while it arrives,
+// and `web.get_stream(url)` reads a response as it comes.
+//
+// WebSocket: `app.websocket(pattern, handler)` upgrades a GET (the handler gets the request and a
+// `Socket`: `recv`, `send_text`, `send_binary`, `ping`, `close`, `drain`), with an `Origin` check, size
+// limits and ping/pong liveness; `web.connect_ws(url, opts)` is the client (`ws://` and `wss://`).
+//
+// HTTP/2: a server with `app.tls(...)` offers `h2` through ALPN (see h2conn.zila, http2.zila and hpack.zila).
+//
+// Not covered: compression. Buffered bodies are whole
+// texts bounded by `max_body` / `max_response`; streamed ones are bounded by `max_stream_body`.
 // =====================================================================
 
 package web
 
 use bufio
+use crypto
 use errors
+use fs
 use json
 use net
 use reflect
@@ -75,8 +94,18 @@ pub type Request = record
     pub raw_path: text
     pub query: Map<text, text>
     pub headers: Map<text, text>
+    // The `Cookie` request header as a map (see `req.cookie`).
+    pub cookies: Map<text, text>
     pub body: text
     pub params: Map<text, text>
+    // The server's form limits, for `read_form` (`max_parts`, `max_field`).
+    pub max_parts: int
+    pub max_field: int
+    // The request body as a reader (`req.body_reader()`): the whole `body` for a buffered route,
+    // the connection for a route registered with `post_stream` and friends.
+    pub reader: BodyReader
+    // True when the request came over TLS (`https`).
+    pub secure: bool
 end
 
 // The value of a path parameter (`/users/:id`), or `nil`.
@@ -104,10 +133,26 @@ pub func (r: Request) header(name: text) -> text?
     return nil
 end
 
+// `cookies` holds the finished `Set-Cookie` header values, one per line written (see `with_cookie`).
+// A streamed response (`web.stream`, `web.sse`, `web.send_file`) has `streaming` set, an empty
+// `body`, and a `producer` that the server runs after the head is sent.
 pub type Response = record
     pub status: int
     pub headers: Map<text, text>
+    pub cookies: []text
     pub body: text
+    streaming: bool
+    producer: func(Writer) -> error
+end
+
+func no_producer(w: Writer) -> error
+    return
+end
+
+// True for a response made by `web.stream`, `web.sse` or `web.send_file` (its `body` is empty): a
+// middleware that reads or rewrites `res.body` (compression, caching) should leave it alone.
+pub func (r: Response) is_stream() -> bool
+    return r.streaming
 end
 
 pub type Handler = func(Request) -> Response or error
@@ -123,7 +168,7 @@ pub let UnsupportedMedia: ErrorKind = errors.kind("web.UnsupportedMedia") ?? err
 func with_type(status: int, kind: text, body: text) -> Response
     var h: Map<text, text> = {}
     h["Content-Type"] = kind
-    return Response { status: status, headers: h, body: body }
+    return Response { status: status, headers: h, cookies: [], body: body, streaming: false, producer: no_producer }
 end
 
 // A plain text response.
@@ -158,9 +203,14 @@ pub func redirect_with(status: int, url: text) -> Response
 end
 
 // A response with the headers of `r` plus `name: value`.
+// A `Set-Cookie` header is stored as a cookie entry, so several of them stay separate lines.
 pub func (r: Response) with_header(name: text, value: text) -> Response
     var out = r
-    out.headers[name] = value
+    if text.lower(name) == "set-cookie"
+        out.cookies.add(value)
+    else
+        out.headers[name] = value
+    end
     return out
 end
 
@@ -175,10 +225,12 @@ end
 pub func reason(status: int) -> text
     match status
         100 -> return "Continue"
+        101 -> return "Switching Protocols"
         200 -> return "OK"
         201 -> return "Created"
         202 -> return "Accepted"
         204 -> return "No Content"
+        206 -> return "Partial Content"
         301 -> return "Moved Permanently"
         302 -> return "Found"
         303 -> return "See Other"
@@ -196,8 +248,10 @@ pub func reason(status: int) -> text
         413 -> return "Payload Too Large"
         414 -> return "URI Too Long"
         415 -> return "Unsupported Media Type"
+        416 -> return "Range Not Satisfiable"
         422 -> return "Unprocessable Entity"
         429 -> return "Too Many Requests"
+        426 -> return "Upgrade Required"
         431 -> return "Request Header Fields Too Large"
         500 -> return "Internal Server Error"
         501 -> return "Not Implemented"
@@ -212,7 +266,8 @@ end
 // ---------------------------------------------------------------------------
 
 // The status of an error's kind: InvalidInput 400, Unauthenticated 401, PermissionDenied 403,
-// NotFound 404, AlreadyExists 409, UnsupportedMedia 415, Unavailable 503, Timeout 504, others 500.
+// NotFound 404, AlreadyExists 409, UnsupportedMedia 415, TooLarge 413, RequestTimeout 408 (the client
+// stopped sending a streamed body), Unavailable 503, Timeout 504, others 500.
 pub func status_of(e: error) -> int
     if e.kind == errors.InvalidInput
         return 400
@@ -231,6 +286,12 @@ pub func status_of(e: error) -> int
     end
     if e.kind == UnsupportedMedia
         return 415
+    end
+    if e.kind == TooLarge
+        return 413
+    end
+    if e.kind == RequestTimeout
+        return 408
     end
     if e.kind == errors.Unavailable
         return 503
@@ -616,6 +677,1065 @@ pub func unescape(s: text, plus: bool) -> text or error
 end
 
 // ---------------------------------------------------------------------------
+// Forms: urlencoded and multipart request bodies, and building them for the client
+// ---------------------------------------------------------------------------
+
+// The kind of the error `read_form` returns for too many parts or a text field that is too long (413).
+pub let TooLarge: ErrorKind = errors.kind("web.TooLarge") ?? errors.Other
+
+// The kind of the error a streamed request body read returns when the client stops sending for
+// longer than `read_timeout` (408).
+pub let RequestTimeout: ErrorKind = errors.kind("web.RequestTimeout") ?? errors.Other
+
+// A text field of a form.
+pub type FormField = record
+    pub name: text
+    pub value: text
+end
+
+// An uploaded file. `filename` is safe to join to a directory (last path component, no control
+// characters, never `.` or `..`); `raw_filename` is what the client sent (for a `filename*` name,
+// that name percent-decoded). `content_type` and `filename` are claims of the client.
+pub type FormFile = record
+    pub name: text
+    pub filename: text
+    pub raw_filename: text
+    pub content_type: text
+    pub data: text
+    // For a file written to disk by `save_form`: where it is and how many bytes it has (`data` is
+    // empty). For a file read by `read_form`, `path` is "" and `size` is `data.len`.
+    pub path: text
+    pub size: long
+end
+
+// What `read_form` returns: the text fields and the files, each in the order sent.
+pub type Form = record
+    pub fields: []FormField
+    pub uploads: []FormFile
+end
+
+// The first value of a field, or `nil`. Names are case-sensitive.
+pub func (f: Form) value(name: text) -> text?
+    for x in f.fields
+        if x.name == name
+            return x.value
+        end
+    end
+    return nil
+end
+
+// Every value of a field, in order (empty when it was not sent).
+pub func (f: Form) values(name: text) -> []text
+    var out: []text = []
+    for x in f.fields
+        if x.name == name
+            out.add(x.value)
+        end
+    end
+    return out
+end
+
+// The first file of that name, or `nil`.
+pub func (f: Form) file(name: text) -> FormFile?
+    for x in f.uploads
+        if x.name == name
+            return x
+        end
+    end
+    return nil
+end
+
+// Every file of that name, in order.
+pub func (f: Form) files(name: text) -> []FormFile
+    var out: []FormFile = []
+    for x in f.uploads
+        if x.name == name
+            out.add(x)
+        end
+    end
+    return out
+end
+
+// ---- byte-wise helpers (a form body is binary: no character-based slicing) ----
+
+func has_at(s: text, i: int, part: text) -> bool
+    if i < 0 or i + part.len > s.len
+        return false
+    end
+    for j in 0..part.len
+        if s.byte(i + j) != part.byte(j)
+            return false
+        end
+    end
+    return true
+end
+
+func is_blank(b: int) -> bool
+    return b == 32 or b == 9
+end
+
+// `s` without leading and trailing spaces and tabs.
+func trim_blank(s: text) -> text
+    var a = 0
+    var z = s.len
+    while a < z and is_blank(int(s.byte(a)))
+        a += 1
+    end
+    while z > a and is_blank(int(s.byte(z - 1)))
+        z -= 1
+    end
+    return s.__raw_slice(a, z)
+end
+
+// ASCII letters lower-cased, every other byte untouched.
+func ascii_lower(s: text) -> text
+    var any = false
+    for i in 0..s.len
+        let b = int(s.byte(i))
+        if b >= 65 and b <= 90
+            any = true
+        end
+    end
+    if not any
+        return s
+    end
+    var out: []long = []
+    for i in 0..s.len
+        var b = long(s.byte(i))
+        if b >= 65 and b <= 90
+            b += 32
+        end
+        out.add(b)
+    end
+    return crypto.from_bytes(out)
+end
+
+type Param = record
+    name: text
+    value: text
+end
+
+// A header value of the shape `main; key=value; key="quoted; value"` as parameters: the first is
+// the main value (empty name); the others have lower-case names. A quoted value ends at the next
+// `"` (browsers percent-encode quotes and do not escape backslashes).
+func header_params(s: text) -> []Param
+    var out: []Param = []
+    var i = 0
+    var e = text.index_of(s, ";")
+    if e < 0
+        e = s.len
+    end
+    out.add(Param { name: "", value: trim_blank(s.__raw_slice(0, e)) })
+    i = e
+    while i < s.len
+        i += 1
+        while i < s.len and is_blank(int(s.byte(i)))
+            i += 1
+        end
+        var ne = i
+        while ne < s.len and int(s.byte(ne)) != 61 and int(s.byte(ne)) != 59
+            ne += 1
+        end
+        let name = ascii_lower(trim_blank(s.__raw_slice(i, ne)))
+        i = ne
+        var value = ""
+        if i < s.len and int(s.byte(i)) == 61
+            i += 1
+            while i < s.len and is_blank(int(s.byte(i)))
+                i += 1
+            end
+            if i < s.len and int(s.byte(i)) == 34
+                var q = text.index_from(s, "\"", i + 1)
+                if q < 0
+                    q = s.len
+                end
+                value = s.__raw_slice(i + 1, q)
+                i = q + 1
+                while i < s.len and int(s.byte(i)) != 59
+                    i += 1
+                end
+            else
+                var ve = i
+                while ve < s.len and int(s.byte(ve)) != 59
+                    ve += 1
+                end
+                value = trim_blank(s.__raw_slice(i, ve))
+                i = ve
+            end
+        end
+        if name.len > 0
+            out.add(Param { name: name, value: value })
+        end
+    end
+    return out
+end
+
+// The value of the parameter `name` (not the main one), and whether there is one.
+func param_has(ps: []Param, name: text) -> bool
+    for i in 1..ps.len
+        if ps[i].name == name
+            return true
+        end
+    end
+    return false
+end
+
+func param_value(ps: []Param, name: text) -> text
+    for i in 1..ps.len
+        if ps[i].name == name
+            return ps[i].value
+        end
+    end
+    return ""
+end
+
+// `%22`, `%0D` and `%0A` (what browsers and `web.multipart` write for `"`, CR and LF in a name)
+// decoded; everything else as it is.
+func decode_disposition(s: text) -> text
+    if text.index_of(s, "%") < 0
+        return s
+    end
+    var out: []long = []
+    var i = 0
+    while i < s.len
+        let b = int(s.byte(i))
+        if b == 37 and i + 2 < s.len
+            let h = int(s.byte(i + 1))
+            let l = int(s.byte(i + 2))
+            if h == 50 and l == 50
+                out.add(34)
+                i += 3
+                continue
+            end
+            if h == 48 and (l == 68 or l == 100)
+                out.add(13)
+                i += 3
+                continue
+            end
+            if h == 48 and (l == 65 or l == 97)
+                out.add(10)
+                i += 3
+                continue
+            end
+        end
+        out.add(long(b))
+        i += 1
+    end
+    return crypto.from_bytes(out)
+end
+
+// The last path component of a client file name, without control characters; `.` and `..` become "".
+func safe_filename(raw: text) -> text
+    var start = 0
+    for i in 0..raw.len
+        let b = int(raw.byte(i))
+        if b == 47 or b == 92
+            start = i + 1
+        end
+    end
+    var out: []long = []
+    for i in start..raw.len
+        let b = int(raw.byte(i))
+        if b >= 32 and b != 127
+            out.add(long(b))
+        end
+    end
+    let name = crypto.from_bytes(out)
+    if name == "." or name == ".."
+        return ""
+    end
+    return name
+end
+
+// ---- reading ----
+
+// Parses `a=1&b=x+y%21` (`unescape` with `+` as a space). Empty pairs are skipped.
+func parse_urlencoded(body: text, max_parts: int, max_field: int) -> Form or error
+    var form = Form { fields: [], uploads: [] }
+    var pos = 0
+    var count = 0
+    while pos < body.len
+        var e = text.index_from(body, "&", pos)
+        if e < 0
+            e = body.len
+        end
+        if e > pos
+            count += 1
+            if count > max_parts
+                return error(TooLarge, "the form has more than {max_parts} fields")
+            end
+            let pair = body.__raw_slice(pos, e)
+            let eq = text.index_of(pair, "=")
+            var name = pair
+            var raw_value = ""
+            if eq >= 0
+                name = pair.__raw_slice(0, eq)
+                raw_value = pair.__raw_slice(eq + 1, pair.len)
+            end
+            let value = try unescape(raw_value, true)
+            if value.len > max_field
+                return error(TooLarge, "a form field is longer than {max_field} bytes")
+            end
+            let fname = try unescape(name, true)
+            form.fields.add(FormField { name: fname, value: value })
+        end
+        pos = e + 1
+    end
+    return form
+end
+
+// The boundary parameter of a multipart `Content-Type`: 1 to 70 characters of the RFC 2046 set.
+func boundary_of(ps: []Param) -> text or error
+    if not param_has(ps, "boundary")
+        return error(errors.InvalidInput, "a multipart body needs a boundary in its Content-Type")
+    end
+    let b = param_value(ps, "boundary")
+    if b.len == 0
+        return error(errors.InvalidInput, "a multipart body needs a boundary in its Content-Type")
+    end
+    if b.len > 70
+        return error(errors.InvalidInput, "the multipart boundary is longer than 70 characters")
+    end
+    for i in 0..b.len
+        let c = int(b.byte(i))
+        let ok = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 39 or c == 40 or c == 41 or c == 43 or c == 95 or c == 44 or c == 45 or c == 46 or c == 47 or c == 58 or c == 61 or c == 63 or c == 32
+        if not ok or (c == 32 and i == b.len - 1)
+            return error(errors.InvalidInput, "the multipart boundary has a character that is not allowed")
+        end
+    end
+    return b
+end
+
+// Whether the delimiter that starts at `q` (just after `--boundary`) is a whole line: the closing
+// `--`, or blanks and a CRLF.
+func delimiter_ends(body: text, q: int) -> bool
+    if has_at(body, q, "--")
+        return true
+    end
+    var i = q
+    while i < body.len and is_blank(int(body.byte(i)))
+        i += 1
+    end
+    return has_at(body, i, "\r\n")
+end
+
+// The position of the next `--boundary` that starts a line at or after `from` (`from` itself counts
+// at the very start of the body), or -1. Linear: every candidate starts at a CRLF that is passed.
+func find_delimiter(body: text, dl: text, from: int) -> int
+    var i = from
+    if from == 0 and has_at(body, 0, dl) and delimiter_ends(body, dl.len)
+        return 0
+    end
+    let crlf = "\r\n" + dl
+    while true
+        let j = text.index_from(body, crlf, i)
+        if j < 0
+            return -1
+        end
+        if delimiter_ends(body, j + 2 + dl.len)
+            return j + 2
+        end
+        i = j + 1
+    end
+    return -1
+end
+
+// What the headers of one part say.
+type PartInfo = record
+    name: text
+    is_file: bool
+    raw: text
+    decoded: text
+    content_type: text
+end
+
+// The headers of a part (the text before the blank line, without it).
+func part_info(head: text) -> PartInfo or error
+    var disposition = ""
+    var seen = false
+    var ctype = ""
+    if head.len > 0
+        var pos = 0
+        while pos <= head.len
+            var e = text.index_from(head, "\r\n", pos)
+            if e < 0
+                e = head.len
+            end
+            let line = head.__raw_slice(pos, e)
+            let colon = text.index_of(line, ":")
+            if colon <= 0
+                return error(errors.InvalidInput, "a multipart part has a malformed header line")
+            end
+            let hname = ascii_lower(trim_blank(line.__raw_slice(0, colon)))
+            let hvalue = trim_blank(line.__raw_slice(colon + 1, line.len))
+            if hname == "content-disposition" and not seen
+                disposition = hvalue
+                seen = true
+            else if hname == "content-type"
+                ctype = hvalue
+            end
+            pos = e + 2
+        end
+    end
+    if not seen
+        return error(errors.InvalidInput, "a multipart part has no Content-Disposition")
+    end
+    let ps = header_params(disposition)
+    if ascii_lower(ps[0].value) != "form-data" or not param_has(ps, "name")
+        return error(errors.InvalidInput, "a multipart part needs Content-Disposition: form-data; name=...")
+    end
+    let name = decode_disposition(param_value(ps, "name"))
+    let has_plain = param_has(ps, "filename")
+    let has_ext = param_has(ps, "filename*")
+    if not has_plain and not has_ext
+        return PartInfo { name: name, is_file: false, raw: "", decoded: "", content_type: "" }
+    end
+    var raw = param_value(ps, "filename")
+    var decoded = decode_disposition(raw)
+    if has_ext
+        // RFC 5987: charset ' language ' percent-encoded; only UTF-8 is understood
+        let ext = param_value(ps, "filename*")
+        let q1 = text.index_of(ext, "'")
+        var q2 = -1
+        if q1 >= 0
+            q2 = text.index_from(ext, "'", q1 + 1)
+        end
+        if q2 >= 0 and ascii_lower(ext.__raw_slice(0, q1)) == "utf-8"
+            match unescape(ext.__raw_slice(q2 + 1, ext.len), false)
+                ok(v) ->
+                    raw = v
+                    decoded = v
+                err(e) -> raw = raw
+            end
+        end
+    end
+    var content_type = ctype
+    if content_type.len == 0
+        content_type = "application/octet-stream"
+    end
+    return PartInfo { name: name, is_file: true, raw: raw, decoded: decoded, content_type: content_type }
+end
+
+// One part (headers, blank line, data) into the form.
+func add_part(form: Form, part: text, max_field: int) -> Form or error
+    var out = form
+    var head = ""
+    var data = ""
+    if has_at(part, 0, "\r\n")
+        data = part.__raw_slice(2, part.len)
+    else
+        let he = text.index_of(part, "\r\n\r\n")
+        if he < 0
+            head = part
+        else
+            head = part.__raw_slice(0, he)
+            data = part.__raw_slice(he + 4, part.len)
+        end
+    end
+    let info = try part_info(head)
+    if not info.is_file
+        if data.len > max_field
+            return error(TooLarge, "the field '{info.name}' is longer than {max_field} bytes")
+        end
+        out.fields.add(FormField { name: info.name, value: data })
+        return out
+    end
+    out.uploads.add(FormFile { name: info.name, filename: safe_filename(info.decoded), raw_filename: info.raw, content_type: info.content_type, data: data, path: "", size: long(data.len) })
+    return out
+end
+
+func parse_multipart(body: text, boundary: text, max_parts: int, max_field: int) -> Form or error
+    let dl = "--" + boundary
+    var form = Form { fields: [], uploads: [] }
+    var p = find_delimiter(body, dl, 0)
+    if p < 0
+        return error(errors.InvalidInput, "the multipart body has no opening boundary")
+    end
+    var count = 0
+    while true
+        let q = p + dl.len
+        if has_at(body, q, "--")
+            return form
+        end
+        var start = q
+        while start < body.len and is_blank(int(body.byte(start)))
+            start += 1
+        end
+        start += 2
+        let nx = find_delimiter(body, dl, start)
+        if nx < 0
+            return error(errors.InvalidInput, "the multipart body has no closing boundary")
+        end
+        count += 1
+        if count > max_parts
+            return error(TooLarge, "the form has more than {max_parts} parts")
+        end
+        form = try add_part(form, body.__raw_slice(start, nx - 2), max_field)
+        p = nx
+    end
+    return form
+end
+
+// Reads the body of a request sent as `application/x-www-form-urlencoded` or `multipart/form-data`
+// into a `Form`. Any other `Content-Type` is an `UnsupportedMedia` error (415), a malformed body an
+// `InvalidInput` error (400) and a body past `max_parts` or `max_field` a `TooLarge` error (413).
+// The limits are the server's (`req.max_parts`, `req.max_field`); the body is already bounded by
+// `max_body`.
+pub func read_form(req: Request) -> Form or error
+    let ps = header_params(req.header("content-type") ?? "")
+    let media = ascii_lower(ps[0].value)
+    if media == "application/x-www-form-urlencoded"
+        return try parse_urlencoded(req.body, req.max_parts, req.max_field)
+    end
+    if media == "multipart/form-data"
+        let b = try boundary_of(ps)
+        return try parse_multipart(req.body, b, req.max_parts, req.max_field)
+    end
+    return error(UnsupportedMedia, "the body must be a form (Content-Type: application/x-www-form-urlencoded or multipart/form-data)")
+end
+
+// ---- building ----
+
+// An urlencoded body from a map: `a=1&b=x%20y`. Names and values are percent-encoded.
+pub func form_text(fields: Map<text, text>) -> text
+    var out = ""
+    var first = true
+    for k, v in fields
+        if not first
+            out = out + "&"
+        end
+        first = false
+        out = out + cookie_encode(k) + "=" + cookie_encode(v)
+    end
+    return out
+end
+
+// A part to send: a text field (`web.field`) or a file (`web.upload`).
+pub type Part = record
+    pub name: text
+    pub filename: text?
+    pub content_type: text?
+    pub data: text
+end
+
+// A text field part.
+pub func field(name: text, value: text) -> Part
+    return Part { name: name, filename: nil, content_type: nil, data: value }
+end
+
+// A file part; `content_type` defaults to `application/octet-stream`.
+pub func upload(name: text, filename: text, data: text, content_type: text = "application/octet-stream") -> Part
+    return Part { name: name, filename: filename, content_type: content_type, data: data }
+end
+
+// What `web.multipart` builds: the `Content-Type` header value (with the boundary) and the body.
+pub type Multipart = record
+    pub content_type: text
+    pub body: text
+end
+
+func quote_name(s: text) -> text
+    var out: []long = []
+    for i in 0..s.len
+        let b = int(s.byte(i))
+        if b == 34
+            out.add(37)
+            out.add(50)
+            out.add(50)
+        else if b == 13
+            out.add(37)
+            out.add(48)
+            out.add(68)
+        else if b == 10
+            out.add(37)
+            out.add(48)
+            out.add(65)
+        else
+            out.add(long(b))
+        end
+    end
+    return crypto.from_bytes(out)
+end
+
+func random_boundary(attempt: int) -> text or error
+    let r = try crypto.random(16)
+    return crypto.hex(r)
+end
+
+func occurs_in_parts(parts: []Part, delimiter: text) -> bool
+    for p in parts
+        if text.contains(p.data, delimiter)
+            return true
+        end
+    end
+    return false
+end
+
+// `multipart` with the boundaries drawn by `draw(attempt)`, attempt 0, 1, ... (until one does not
+// occur in any part; for tests). A boundary must be valid (1 to 70 characters of the RFC 2046 set).
+pub func multipart_with(parts: []Part, draw: func(int) -> text or error) -> Multipart or error
+    var boundary = ""
+    var tries = 0
+    while true
+        let b = try draw(tries)
+        tries += 1
+        let ok = occurs_in_parts(parts, "--" + b)
+        if not ok
+            boundary = b
+            break
+        end
+        if tries >= 16
+            return error(errors.Unavailable, "could not find a multipart boundary that is not in the data")
+        end
+    end
+    let bounds = try boundary_of(header_params("x; boundary=" + boundary))
+    var out = ""
+    for p in parts
+        var disp = "form-data; name=\"" + quote_name(p.name) + "\""
+        if p.filename != nil
+            disp = disp + "; filename=\"" + quote_name(p.filename ?? "") + "\""
+        end
+        out = out + "--" + bounds + "\r\nContent-Disposition: " + disp + "\r\n"
+        if p.content_type != nil
+            let c = p.content_type ?? ""
+            if text.contains(c, "\r") or text.contains(c, "\n")
+                return error(errors.InvalidInput, "a part content type has a line break")
+            end
+            out = out + "Content-Type: " + c + "\r\n"
+        end
+        out = out + "\r\n" + p.data + "\r\n"
+    end
+    out = out + "--" + bounds + "--\r\n"
+    return Multipart { content_type: "multipart/form-data; boundary=" + bounds, body: out }
+end
+
+// A `multipart/form-data` body (random 32-hex-digit boundary that is not in any part) for the
+// client: `web.request(Post, url, headers, m.body)` with `Content-Type: m.content_type`.
+pub func multipart(parts: []Part) -> Multipart or error
+    return try multipart_with(parts, random_boundary)
+end
+
+// ---------------------------------------------------------------------------
+// Cookies
+// ---------------------------------------------------------------------------
+
+// The value of a cookie sent by the client (the `Cookie` request header), or `nil`.
+pub func (r: Request) cookie(name: text) -> text?
+    if r.cookies.has(name)
+        return r.cookies[name]
+    end
+    return nil
+end
+
+// A value without its surrounding double quotes.
+func unquote(v: text) -> text
+    if v.len >= 2 and int(v.byte(0)) == 34 and int(v.byte(v.len - 1)) == 34
+        return v.slice(1, v.len - 1)
+    end
+    return v
+end
+
+// The `Cookie` request header (`a=1; b=2`) as a map; `req.cookies` is this. Names are case-sensitive, the first of a repeated name wins and a pair
+// without `=` or with an empty name is skipped.
+pub func parse_cookie_header(h: text) -> Map<text, text>
+    var out: Map<text, text> = {}
+    if h.len == 0
+        return out
+    end
+    for pair in text.split(h, ";")
+        let t = text.trim(pair)
+        let eq = text.index_of(t, "=")
+        if eq <= 0
+            continue
+        end
+        let name = text.trim(t.slice(0, eq))
+        if name.len == 0 or out.has(name)
+            continue
+        end
+        out[name] = unquote(text.trim(t.slice(eq + 1, t.len)))
+    end
+    return out
+end
+
+// ---- validation ----
+
+// A byte of an HTTP token (RFC 9110, 5.6.2): what a cookie name is made of.
+func is_token_byte(b: int) -> bool
+    if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        return true
+    end
+    return b == 33 or (b >= 35 and b <= 39) or b == 42 or b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126
+end
+
+// A cookie-octet (RFC 6265, 4.1.1): no control, space, `"`, `,`, `;`, `\` and nothing past ASCII.
+func is_cookie_octet(b: int) -> bool
+    return b == 33 or (b >= 35 and b <= 43) or (b >= 45 and b <= 58) or (b >= 60 and b <= 91) or (b >= 93 and b <= 126)
+end
+
+func is_token(s: text) -> bool
+    if s.len == 0
+        return false
+    end
+    for i in 0..s.len
+        if not is_token_byte(int(s.byte(i)))
+            return false
+        end
+    end
+    return true
+end
+
+func is_cookie_value(v: text) -> bool
+    let inner = unquote(v)
+    for i in 0..inner.len
+        if not is_cookie_octet(int(inner.byte(i)))
+            return false
+        end
+    end
+    return true
+end
+
+// No `;` and no control character: what an attribute value (`Path`, `Domain`) must be.
+func is_attribute_value(v: text) -> bool
+    for i in 0..v.len
+        let b = int(v.byte(i))
+        if b == 59 or b < 32 or b == 127
+            return false
+        end
+    end
+    return true
+end
+
+// ---- percent-encoding of values ----
+
+func hex_byte(n: int) -> byte
+    if n < 10
+        return byte(48 + n)
+    end
+    return byte(55 + n)
+end
+
+// Percent-encodes any text so that it is a valid cookie value (only letters, digits and
+// `-._~` stay as they are): `web.cookie_decode` brings it back.
+pub func cookie_encode(s: text) -> text
+    var out: []byte = []
+    for i in 0..s.len
+        let b = int(s.byte(i))
+        let plain = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 46 or b == 95 or b == 126
+        if plain
+            out.add(byte(b))
+        else
+            out.add(byte(37))
+            out.add(hex_byte(b / 16))
+            out.add(hex_byte(b % 16))
+        end
+    end
+    match text.from_bytes(out)
+        ok(t) -> return t
+        err(e) -> return ""
+    end
+    return ""
+end
+
+// The text that `cookie_encode` produced (an `InvalidInput` error for a bad escape).
+pub func cookie_decode(s: text) -> text or error
+    return try unescape(s, false)
+end
+
+// ---- dates ----
+
+let month_names: []text = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+let day_names: []text = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+// Days since 1970-01-01 of a civil date (proleptic Gregorian calendar).
+func days_from_civil(year: int, month: int, day: int) -> int
+    var y = year
+    if month <= 2
+        y -= 1
+    end
+    var era = y / 400
+    if y < 0
+        era = (y - 399) / 400
+    end
+    let yoe = y - era * 400
+    var mp = month - 3
+    if month <= 2
+        mp = month + 9
+    end
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+end
+
+// An HTTP date (`Thu, 01 Jan 1970 00:00:00 GMT`) for a Unix time in seconds (not before 1970).
+pub func http_date(secs: long) -> text
+    var t = secs
+    if t < 0
+        t = 0
+    end
+    let days = int(t / 86400)
+    let rem = int(t % 86400)
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    var m = mp - 9
+    if mp < 10
+        m = mp + 3
+    end
+    var y = yoe + era * 400
+    if m <= 2
+        y += 1
+    end
+    let hh = text.pad_left("{rem / 3600}", 2, "0")
+    let mm = text.pad_left("{(rem % 3600) / 60}", 2, "0")
+    let ss = text.pad_left("{rem % 60}", 2, "0")
+    let dd = text.pad_left("{d}", 2, "0")
+    return "{day_names[(days + 4) % 7]}, {dd} {month_names[m - 1]} {y} {hh}:{mm}:{ss} GMT"
+end
+
+func all_digits(s: text) -> bool
+    if s.len == 0
+        return false
+    end
+    for i in 0..s.len
+        let b = int(s.byte(i))
+        if b < 48 or b > 57
+            return false
+        end
+    end
+    return true
+end
+
+// The Unix time in seconds of an HTTP date, in the forms cookies use: `Wed, 01 Jan 2025 00:00:00
+// GMT` and `Wednesday, 01-Jan-25 00:00:00 GMT`. An `InvalidInput` error for anything else.
+pub func parse_http_date(s: text) -> long or error
+    var flat = text.replace(s, "-", " ")
+    flat = text.replace(flat, ",", " ")
+    var day = -1
+    var year = -1
+    var month = -1
+    var clock = ""
+    for tok in text.split(flat, " ")
+        if tok.len == 0
+            continue
+        end
+        if text.contains(tok, ":")
+            clock = tok
+        else if all_digits(tok)
+            if day < 0
+                match text.parse_int(tok)
+                    ok(n) -> day = n
+                    err(e) -> day = -1
+                end
+            else if year < 0
+                match text.parse_int(tok)
+                    ok(n) -> year = n
+                    err(e) -> year = -1
+                end
+            end
+        else if tok.len >= 3 and month < 0
+            let low = text.lower(tok.slice(0, 3))
+            for i in 0..12
+                if text.lower(month_names[i]) == low
+                    month = i + 1
+                end
+            end
+        end
+    end
+    if day < 1 or day > 31 or year < 0 or month < 1 or clock.len == 0
+        return error(errors.InvalidInput, "not an HTTP date: '{s}'")
+    end
+    if year < 70
+        year += 2000
+    else if year < 100
+        year += 1900
+    end
+    let hms = text.split(clock, ":")
+    if hms.len < 2 or hms.len > 3
+        return error(errors.InvalidInput, "not an HTTP date: '{s}'")
+    end
+    let hh = try text.parse_int(hms[0])
+    let mi = try text.parse_int(hms[1])
+    var se = 0
+    if hms.len == 3
+        se = try text.parse_int(hms[2])
+    end
+    if hh > 23 or mi > 59 or se > 60 or hh < 0 or mi < 0 or se < 0
+        return error(errors.InvalidInput, "not an HTTP date: '{s}'")
+    end
+    let days = days_from_civil(year, month, day)
+    return long(days) * 86400 + long(hh * 3600 + mi * 60 + se)
+end
+
+// ---- the Cookie type ----
+
+pub type SameSite = enum
+    Lax
+    Strict
+    None
+end
+
+// A cookie to send (`Set-Cookie`). Build one with `web.cookie`, which validates it: the fields are
+// not open, so a cookie that exists is one that cannot split a header.
+pub type Cookie = record
+    name: text
+    value: text
+    path: text
+    domain: text
+    max_age: long
+    expires: long
+    secure: bool
+    http_only: bool
+    same_site: SameSite
+end
+
+// A cookie, or an `InvalidInput` error when it could not be sent safely: the name must be an HTTP
+// token; the value only cookie octets (no control character, space, `"`, `,`, `;` or `\`, optionally
+// wrapped in double quotes; use `web.cookie_encode` for arbitrary text); `path` and `domain` no `;`
+// or control character; `SameSite=None` needs `secure`. The defaults are the safe ones: path `/`,
+// `HttpOnly`, `SameSite=Lax`, a session lifetime (`max_age` seconds and `expires` as a Unix time in
+// seconds, `-1` for none). A name that starts with `__Secure-` forces `secure`; `__Host-` forces
+// `secure`, path `/` and no domain.
+pub func cookie(name: text, value: text, path: text = "/", domain: text = "", max_age: long = -1, expires: long = -1, secure: bool = false, http_only: bool = true, same_site: SameSite = Lax) -> Cookie or error
+    if not is_token(name)
+        return error(errors.InvalidInput, "bad cookie name '{name}': it must be an HTTP token")
+    end
+    if not is_cookie_value(value)
+        return error(errors.InvalidInput, "bad value for cookie '{name}': no control character, space, quote, comma, semicolon or backslash (use web.cookie_encode)")
+    end
+    if not is_attribute_value(path)
+        return error(errors.InvalidInput, "bad path for cookie '{name}'")
+    end
+    if not is_attribute_value(domain)
+        return error(errors.InvalidInput, "bad domain for cookie '{name}'")
+    end
+    var c = Cookie { name: name, value: value, path: path, domain: domain, max_age: max_age, expires: expires, secure: secure, http_only: http_only, same_site: same_site }
+    let low = text.lower(name)
+    if text.starts_with(low, "__secure-")
+        c.secure = true
+    end
+    if text.starts_with(low, "__host-")
+        c.secure = true
+        c.path = "/"
+        c.domain = ""
+    end
+    if c.same_site == None and not c.secure
+        return error(errors.InvalidInput, "cookie '{name}': SameSite=None needs secure")
+    end
+    return c
+end
+
+// The value of the `Set-Cookie` header line of a cookie: `sid=abc; Path=/; HttpOnly; SameSite=Lax`.
+pub func (c: Cookie) header() -> text
+    var parts: []text = ["{c.name}={c.value}"]
+    if c.path.len > 0
+        parts.add("Path={c.path}")
+    end
+    if c.domain.len > 0
+        parts.add("Domain={c.domain}")
+    end
+    if c.max_age >= 0
+        parts.add("Max-Age={c.max_age}")
+    end
+    if c.expires >= 0
+        parts.add("Expires={http_date(c.expires)}")
+    end
+    if c.secure
+        parts.add("Secure")
+    end
+    if c.http_only
+        parts.add("HttpOnly")
+    end
+    if c.same_site == Strict
+        parts.add("SameSite=Strict")
+    else if c.same_site == None
+        parts.add("SameSite=None")
+    else
+        parts.add("SameSite=Lax")
+    end
+    return text.join(parts, "; ")
+end
+
+// The response plus a cookie, written as its own `Set-Cookie` line after the ones already there.
+pub func (r: Response) with_cookie(c: Cookie) -> Response
+    var out = r
+    out.cookies.add(c.header())
+    return out
+end
+
+// A cookie that makes the browser delete `name` (`Max-Age=0` and an `Expires` in the past) at the
+// same `path` (and `domain`) it was set with.
+pub func expire_cookie(name: text, path: text = "/", domain: text = "") -> Cookie or error
+    return try cookie(name, "", path: path, domain: domain, max_age: 0, expires: 0)
+end
+
+// ---- signed cookies ----
+
+func cookie_mac(secret: text, name: text, value: text) -> text
+    return crypto.base64url_encode(crypto.hmac_sha256(secret, "{name}={value}"))
+end
+
+// The cookie with `.signature` added to its value: the base64url HMAC-SHA-256 of `name=value`
+// under `secret`. The value stays readable by the client; it cannot be changed or moved to another
+// name unnoticed.
+pub func sign_cookie(secret: text, c: Cookie) -> Cookie or error
+    let v = unquote(c.value)
+    var out = c
+    out.value = v + "." + cookie_mac(secret, c.name, v)
+    return out
+end
+
+// The original value of a signed cookie when `raw` carries a good signature under `secret`.
+func verify_signed(secret: text, name: text, raw: text) -> text?
+    var dot = -1
+    var i = raw.len - 1
+    while i >= 0
+        if int(raw.byte(i)) == 46
+            dot = i
+            break
+        end
+        i -= 1
+    end
+    if dot < 0
+        return nil
+    end
+    let v = raw.slice(0, dot)
+    let sig = raw.slice(dot + 1, raw.len)
+    if crypto.equal(sig, cookie_mac(secret, name, v))
+        return v
+    end
+    return nil
+end
+
+// The value of a cookie signed with `web.sign_cookie` and `secret`; `nil` when the cookie is absent,
+// has no signature or the signature is wrong (compared in constant time).
+pub func (r: Request) signed_cookie(secret: text, name: text) -> text?
+    if not r.cookies.has(name)
+        return nil
+    end
+    return verify_signed(secret, name, r.cookies[name])
+end
+
+// Like `signed_cookie`, accepting a signature made by any of `secrets` (to rotate a secret: the new
+// one first, the old one after it).
+pub func (r: Request) signed_cookie_any(secrets: []text, name: text) -> text?
+    if not r.cookies.has(name)
+        return nil
+    end
+    let raw = r.cookies[name]
+    for s in secrets
+        let v = verify_signed(s, name, raw)
+        if v != nil
+            return v
+        end
+    end
+    return nil
+end
+
+// ---------------------------------------------------------------------------
 // The server
 // ---------------------------------------------------------------------------
 
@@ -624,6 +1744,10 @@ type Route = record
     pattern: text
     segs: []text
     handler: Handler
+    // Registered with `websocket`: a GET that upgrades (its `Allow` does not list HEAD).
+    upgrade: bool
+    // Registered with `post_stream` and friends: the body is not buffered (see `BodyReader`).
+    streaming: bool
 end
 
 // Counters shared by the tasks of one running server.
@@ -645,6 +1769,29 @@ pub type Server = record
     pub idle_timeout: long
     pub write_timeout: long
     pub max_connections: long
+    // Form limits (see `read_form`): parts or pairs per form, and bytes per text field.
+    pub max_parts: int
+    pub max_field: int
+    // The largest body, in bytes, of a route registered as streaming (0: no limit): a read past it
+    // fails with `web.TooLarge`.
+    pub max_stream_body: long
+    // Milliseconds of silence after which a server-sent events stream gets a `: ping` comment (0: none).
+    pub sse_heartbeat: long
+    // HTTP/2 over TLS (`tls(...)`): offered through ALPN when true (the default), at most
+    // `max_streams` concurrent streams per connection, and `stop_grace` milliseconds that `stop()`
+    // gives running streams to finish before closing HTTP/2 connections.
+    pub http2: bool
+    pub max_streams: int
+    pub stop_grace: long
+    // The certificate and key files `tls(...)` was given, and whether its ALPN list offered `h2`:
+    // `start` and `run` rebuild the configuration when `http2` was changed after `tls(...)`.
+    tls_cert: text
+    tls_key: text
+    tls_h2: bool
+    // Set by `tls(...)`: the configuration (one element) every connection's handshake uses.
+    tlscfg: []tls.ServerConfig
+    // The error `tls(...)` returned, which `start` and `run` repeat (empty: none).
+    bad: text
     routes: []Route
     chain: []Middleware
     mapper: func(error) -> Response
@@ -664,6 +1811,18 @@ pub func server(port: long = 8080, host: text = "") -> Server
         idle_timeout: 5000,
         write_timeout: 10000,
         max_connections: 1024,
+        max_parts: 128,
+        max_field: 1048576,
+        max_stream_body: 1073741824,
+        sse_heartbeat: 15000,
+        http2: true,
+        max_streams: 100,
+        stop_grace: 5000,
+        tls_cert: "",
+        tls_key: "",
+        tls_h2: false,
+        tlscfg: [],
+        bad: "",
         routes: [],
         chain: [],
         mapper: default_error,
@@ -685,6 +1844,43 @@ pub func (ref s: Server) on_error(f: func(error) -> Response)
     s.mapper = f
 end
 
+// Makes the server speak HTTPS: `cert_file` is a PEM certificate chain (leaf first) and `key_file`
+// its private key. The files are read now, so a bad pair is an error at startup (and `start` and
+// `run` refuse to listen afterwards). The handshake of each connection runs in that connection's
+// task under `read_timeout`; plain HTTP sent to the port is disconnected. ALPN offers `h2` and
+// `http/1.1` (only `http/1.1` when `http2` is false).
+pub func (ref s: Server) tls(cert_file: text, key_file: text) -> error
+    var protos: []text = ["http/1.1"]
+    if s.http2
+        protos = ["h2", "http/1.1"]
+    end
+    match tls.server_config(cert_file, key_file, tls.ServerOptions { alpn: protos })
+        ok(cfg) ->
+            s.tlscfg = [cfg]
+            s.bad = ""
+            s.tls_cert = cert_file
+            s.tls_key = key_file
+            s.tls_h2 = s.http2
+        err(e) ->
+            s.tlscfg = []
+            s.bad = e.message
+            return e
+    end
+    return
+end
+
+// The ALPN list is fixed when the TLS configuration is built, so a change of `http2` after
+// `tls(...)` rebuilds it from the same files.
+func fit_alpn(ref s: Server) -> error
+    if s.tlscfg.len == 0 or s.tls_h2 == s.http2
+        return
+    end
+    var old = s.tlscfg[0]
+    old.drop()
+    s.tlscfg = []
+    return s.tls(s.tls_cert, s.tls_key)
+end
+
 // Appends a middleware; the first one added is the outermost.
 pub func (ref s: Server) use(m: Middleware)
     s.chain.add(m)
@@ -700,28 +1896,48 @@ func path_segments(path: text) -> []text
     return segs
 end
 
-func add_route(ref s: Server, method: Method, pattern: text, h: Handler)
-    s.routes.add(Route { method: method, pattern: pattern, segs: path_segments(pattern), handler: h })
+func add_route(ref s: Server, method: Method, pattern: text, h: Handler, streaming: bool)
+    s.routes.add(Route { method: method, pattern: pattern, segs: path_segments(pattern), handler: h, upgrade: false, streaming: streaming })
 end
 
 pub func (ref s: Server) get(pattern: text, h: Handler)
-    add_route(ref s, Get, pattern, h)
+    add_route(ref s, Get, pattern, h, false)
 end
 
 pub func (ref s: Server) post(pattern: text, h: Handler)
-    add_route(ref s, Post, pattern, h)
+    add_route(ref s, Post, pattern, h, false)
 end
 
 pub func (ref s: Server) put(pattern: text, h: Handler)
-    add_route(ref s, Put, pattern, h)
+    add_route(ref s, Put, pattern, h, false)
 end
 
 pub func (ref s: Server) delete(pattern: text, h: Handler)
-    add_route(ref s, Delete, pattern, h)
+    add_route(ref s, Delete, pattern, h, false)
 end
 
 pub func (ref s: Server) patch(pattern: text, h: Handler)
-    add_route(ref s, Patch, pattern, h)
+    add_route(ref s, Patch, pattern, h, false)
+end
+
+// Routes whose request body is not read before the handler runs: the handler reads it in pieces
+// through `req.body_reader()` (`req.body` is empty), bounded by `max_stream_body` instead of
+// `max_body`. A body the handler leaves unread is discarded when it is at most 64 KiB; with more
+// left the connection closes after the response.
+pub func (ref s: Server) post_stream(pattern: text, h: Handler)
+    add_route(ref s, Post, pattern, h, true)
+end
+
+pub func (ref s: Server) put_stream(pattern: text, h: Handler)
+    add_route(ref s, Put, pattern, h, true)
+end
+
+pub func (ref s: Server) patch_stream(pattern: text, h: Handler)
+    add_route(ref s, Patch, pattern, h, true)
+end
+
+pub func (ref s: Server) on_stream(method: Method, pattern: text, h: Handler)
+    add_route(ref s, method, pattern, h, true)
 end
 
 // ---- routing ----
@@ -777,7 +1993,7 @@ end
 func find_route(routes: []Route, method: Method, segs: []text) -> Found
     var best = ""
     var found = false
-    var chosen = Route { method: Get, pattern: "", segs: [], handler: no_handler }
+    var chosen = Route { method: Get, pattern: "", segs: [], handler: no_handler, upgrade: false, streaming: false }
     var chosen_params: Map<text, text> = {}
     for r in routes
         if r.method == method
@@ -792,6 +2008,27 @@ func find_route(routes: []Route, method: Method, segs: []text) -> Found
         end
     end
     return Found { ok: found, route: chosen, params: chosen_params }
+end
+
+// What the router would do with a request: whether a route matches and whether it is a streaming one.
+type Kind = record
+    found: bool
+    streaming: bool
+end
+
+func route_kind(routes: []Route, req: Request) -> Kind
+    var decoded: []text = []
+    for s in path_segments(req.raw_path)
+        match unescape(s, false)
+            ok(d) -> decoded.add(d)
+            err(e) -> return Kind { found: false, streaming: false }
+        end
+    end
+    var f = find_route(routes, req.method, decoded)
+    if not f.ok and req.method == Head
+        f = find_route(routes, Get, decoded)
+    end
+    return Kind { found: f.ok, streaming: f.ok and f.route.streaming }
 end
 
 func has_name(names: []text, n: text) -> bool
@@ -814,7 +2051,7 @@ func allowed(routes: []Route, segs: []text) -> text
             if not has_name(names, n)
                 names.add(n)
             end
-            if r.method == Get
+            if r.method == Get and not r.upgrade
                 has_get = true
             end
         end
@@ -862,17 +2099,24 @@ func build_entry(s: Server) -> Handler
     return h
 end
 
-// A middleware that prints `METHOD /path status Nms` for every request.
+// A middleware that prints `METHOD /path status Nms` for every request. For a streamed response
+// the line is printed when the head is ready (the stream has not run yet): the status is the
+// head's, the time is up to the head, and `(stream)` follows it.
 pub func logger() -> Middleware
     return func(req, next)
         let t0 = task.now()
         let result = next(req)
         var status = 500
+        var mark = ""
         match result
-            ok(r) -> status = r.status
+            ok(r) ->
+                status = r.status
+                if r.streaming
+                    mark = " (stream)"
+                end
             err(e) -> status = status_of(e)
         end
-        print("{req.method.name()} {req.path} {status} {task.now() - t0}ms")
+        print("{req.method.name()} {req.path} {status} {task.now() - t0}ms{mark}")
         return result
     end
 end
@@ -938,6 +2182,20 @@ func (s: Source) fill() -> error
     return
 end
 
+// Closes the connection: a TLS one sends close_notify first.
+async func (s: Source) close()
+    if s.secure.len > 0
+        await s.secure[0].close()
+    else
+        await s.conn.close()
+    end
+end
+
+// True for the error `tls` reports when a peer's socket ended without close_notify.
+func missing_close_notify(e: error) -> bool
+    return text.contains(e.message, "closed without close_notify")
+end
+
 func (s: Source) send(data: text) -> error
     if s.secure.len > 0
         try await s.secure[0].write(data)
@@ -992,6 +2250,298 @@ func (s: Source) exact(n: int) -> text or error
 end
 
 // ---------------------------------------------------------------------------
+// A body read piece by piece
+// ---------------------------------------------------------------------------
+
+// A request body (`req.body_reader()`) or a response body (`StreamResponse.reader`) read in pieces:
+// `Content-Length` and `chunked` framing are decoded, a body that ends when the connection closes is
+// read to its end. Memory use does not depend on the size of the body.
+#[shared]
+pub type BodyReader = record
+    src: []Source
+    // 0: text already in memory, 1: a counted body, 2: a chunked body, 3: until the connection closes
+    mode: int
+    data: text
+    pos: int
+    // Mode 1: bytes still to come. Mode 2: bytes left in the current chunk.
+    left: long
+    need_crlf: bool
+    ended: bool
+    // Bytes handed out so far, and the most that may be (0: no limit).
+    total: long
+    limit: long
+    // Each read must make progress within `timeout` ms; `stall` is the kind of the error otherwise.
+    timeout: long
+    stall: ErrorKind
+    line_max: int
+    g: Guard
+    // The client sent `Expect: 100-continue` and has not been answered yet.
+    pending: bool
+    // A read failed: the connection is no longer usable.
+    broken: bool
+    // `close()` closes the connection (the reader of a client response).
+    owned: bool
+    // Mode 4 (an HTTP/2 stream, see h2conn.zila): the stream and its connection, one element each.
+    h2: []H2Stream
+    h2c: []H2Conn
+end
+
+// A reader over text you already have: `req.body_reader()` of a buffered route is one, and so is
+// what tests put in a `Request` they build.
+pub func text_reader(data: text) -> BodyReader
+    return BodyReader {
+        src: [],
+        mode: 0,
+        data: data,
+        pos: 0,
+        left: 0,
+        need_crlf: false,
+        ended: data.len == 0,
+        total: 0,
+        limit: 0,
+        timeout: 0,
+        stall: errors.Timeout,
+        line_max: 8192,
+        g: Guard { gen: 0, fired: false },
+        pending: false,
+        broken: false,
+        owned: false,
+        h2: [],
+        h2c: []
+    }
+end
+
+// The body of the request as a reader. On a route registered with `post_stream` and friends this
+// is the connection itself; on any other route it reads `req.body`.
+pub func (r: Request) body_reader() -> BodyReader
+    return r.reader
+end
+
+// The next piece of the body, at most `max` bytes (the caller holds the timer).
+func (b: BodyReader) next_piece(max: int) -> text or error
+    let src = b.src[0]
+    if b.mode == 3
+        if src.buf.unread() == 0
+            try src.fill()
+            if src.buf.unread() == 0
+                b.ended = true
+                return ""
+            end
+        end
+        let p = src.buf.take(max)
+        b.total += long(p.len)
+        return p
+    end
+    if b.mode == 1
+        if b.left <= 0
+            b.ended = true
+            return ""
+        end
+    else
+        if b.left == 0
+            if b.need_crlf
+                let nl = try src.line(1024)
+                if nl.over or nl.text.len != 0
+                    return error(errors.InvalidInput, "bad chunk")
+                end
+                b.need_crlf = false
+            end
+            let sz = try src.line(b.line_max)
+            if sz.over
+                return error(errors.InvalidInput, "bad chunk size")
+            end
+            var hex = sz.text
+            let semi = text.index_of(hex, ";")
+            if semi >= 0
+                hex = hex.slice(0, semi)
+            end
+            let n = parse_hex(text.trim(hex))
+            if n < 0
+                return error(errors.InvalidInput, "bad chunk size '{sz.text}'")
+            end
+            if n == 0
+                // trailers are read and ignored
+                while true
+                    let t = try src.line(65536)
+                    if t.over or t.text.len == 0
+                        break
+                    end
+                end
+                b.ended = true
+                return ""
+            end
+            b.left = long(n)
+        end
+    end
+    if b.limit > 0 and b.total >= b.limit
+        return error(TooLarge, "the body is larger than {b.limit} bytes")
+    end
+    var want: long = long(max)
+    if want > b.left
+        want = b.left
+    end
+    if b.limit > 0 and want > b.limit - b.total
+        want = b.limit - b.total
+    end
+    if src.buf.unread() == 0
+        try src.fill()
+        if src.buf.unread() == 0
+            return error(errors.UnexpectedEof, "the connection closed in the middle of the body")
+        end
+    end
+    let p = src.buf.take(int(want))
+    b.left -= long(p.len)
+    b.total += long(p.len)
+    if b.mode == 1
+        if b.left <= 0
+            b.ended = true
+        end
+    else if b.left == 0
+        b.need_crlf = true
+    end
+    return p
+end
+
+// Up to `max` bytes of the body, in order; empty text once the body is over. An error means the
+// body was cut short, did not arrive in time (`web.RequestTimeout` for a request, `Timeout` for a
+// response), was longer than `max_stream_body` (`web.TooLarge`) or was not framed properly. The
+// first read of a request that sent `Expect: 100-continue` answers `100 Continue`.
+pub func (b: BodyReader) read(max: int) -> text or error
+    if b.mode == 4
+        return h2_body_read(b, max)
+    end
+    if b.mode == 0
+        if b.pos >= b.data.len or max <= 0
+            return ""
+        end
+        var n = b.data.len - b.pos
+        if n > max
+            n = max
+        end
+        let piece = b.data.__raw_slice(b.pos, b.pos + n)
+        b.pos += n
+        b.total += long(n)
+        if b.pos >= b.data.len
+            b.ended = true
+        end
+        return piece
+    end
+    if b.ended or max <= 0
+        return ""
+    end
+    if b.broken
+        return error(errors.Closed, "the body can no longer be read: an earlier read failed")
+    end
+    if b.pending
+        b.pending = false
+        let src = b.src[0]
+        arm(src.conn, b.g, b.timeout, true)
+        let sent = sent_ok(src, "HTTP/1.1 100 Continue\r\n\r\n")
+        disarm(b.g)
+        if not sent
+            b.broken = true
+            return error(errors.Closed, "the connection is closed")
+        end
+    end
+    arm(b.src[0].conn, b.g, b.timeout, false)
+    var out = ""
+    var failure: error? = nil
+    match b.next_piece(max)
+        ok(p) -> out = p
+        err(e) -> failure = e
+    end
+    let fired = b.g.fired
+    disarm(b.g)
+    if failure != nil
+        b.broken = true
+        b.release()
+        if fired
+            return error(b.stall, "no data arrived for {b.timeout} ms")
+        end
+        return failure
+    end
+    if b.ended
+        b.release()
+    end
+    return out
+end
+
+// Closes the connection of a reader that owns it (a client response), once it is over or failed.
+func (b: BodyReader) release()
+    if b.owned and b.src.len > 0
+        await b.src[0].close()
+    end
+end
+
+// The rest of the body as one text; a `web.TooLarge` error when it is longer than `limit` bytes
+// (a negative `limit` means no limit).
+pub func (b: BodyReader) read_all(limit: long) -> text or error
+    var parts: []text = []
+    var got: long = 0
+    while true
+        let p = try b.read(65536)
+        if p.len == 0
+            break
+        end
+        got += long(p.len)
+        if limit >= 0 and got > limit
+            return error(TooLarge, "the body is longer than {limit} bytes")
+        end
+        parts.add(p)
+    end
+    return text.join(parts, "")
+end
+
+// The bytes of the body not read yet when that is known (a counted body or text in memory), else
+// -1 (a chunked body, or one that ends when the connection closes). The language has no optional
+// `long`, so the unknown case is a negative number.
+pub func (b: BodyReader) remaining() -> long
+    if b.mode == 0
+        return long(b.data.len - b.pos)
+    end
+    if b.mode == 1
+        return b.left
+    end
+    if b.mode == 4
+        let st = b.h2[0]
+        if st.expected >= 0
+            return st.expected - b.total
+        end
+    end
+    return -1
+end
+
+// Ends the body: for the reader of a client response, closes the connection (do it when you stop
+// before the end). A request's reader needs no closing.
+pub func (b: BodyReader) close()
+    b.ended = true
+    b.release()
+end
+
+// Reads and drops what is left of a body, at most `cap` bytes; false when more is left, a read
+// failed, or the client is still waiting for `100 Continue`: the connection cannot go on.
+func drain_body(b: BodyReader, cap: long) -> bool
+    if b.mode == 0 or b.ended
+        return true
+    end
+    if b.broken or b.pending
+        return false
+    end
+    var n: long = 0
+    while not b.ended
+        match b.read(8192)
+            ok(p) ->
+                n += long(p.len)
+                if n > cap
+                    return false
+                end
+            err(e) -> return false
+        end
+    end
+    return true
+end
+
+// ---------------------------------------------------------------------------
 // Parsing a request
 // ---------------------------------------------------------------------------
 
@@ -1001,14 +2551,16 @@ type Parsed = record
     msg: text
     req: Request
     close: bool
+    // The route is a streaming one: the body is still on the connection (`req.reader`).
+    streaming: bool
 end
 
 func empty_request() -> Request
-    return Request { method: Get, version: "HTTP/1.1", path: "/", raw_path: "/", query: {}, headers: {}, body: "", params: {} }
+    return Request { method: Get, version: "HTTP/1.1", path: "/", raw_path: "/", query: {}, headers: {}, cookies: {}, body: "", params: {}, max_parts: 128, max_field: 1048576, reader: text_reader(""), secure: false }
 end
 
 func refuse(status: int, msg: text) -> Parsed
-    return Parsed { done: false, status: status, msg: msg, req: empty_request(), close: true }
+    return Parsed { done: false, status: status, msg: msg, req: empty_request(), close: true, streaming: false }
 end
 
 func is_method(name: text) -> bool
@@ -1080,7 +2632,7 @@ end
 // The caller has already made sure that some bytes (or the end) are there.
 func read_request(src: Source, srv: Server) -> Parsed or error
     if src.buf.unread() == 0 and src.buf.finished()
-        return Parsed { done: true, status: 0, msg: "", req: empty_request(), close: true }
+        return Parsed { done: true, status: 0, msg: "", req: empty_request(), close: true, streaming: false }
     end
     // skip empty lines before a request line (RFC 9112, 2.2)
     var first = try src.line(srv.max_line)
@@ -1152,11 +2704,20 @@ func read_request(src: Source, srv: Server) -> Parsed or error
         end
         let value = text.trim(l.text.slice(colon + 1, l.text.len))
         if req.headers.has(name)
-            req.headers[name] = req.headers[name] + ", " + value
+            // repeated Cookie headers (HTTP/2 style) are joined the way a cookie header is written
+            var sep = ", "
+            if name == "cookie"
+                sep = "; "
+            end
+            req.headers[name] = req.headers[name] + sep + value
         else
             req.headers[name] = value
         end
     end
+    req.cookies = parse_cookie_header(req.headers.get("cookie", ""))
+    req.secure = src.secure.len > 0
+    req.max_parts = srv.max_parts
+    req.max_field = srv.max_field
     // body framing
     let has_te = req.headers.has("transfer-encoding")
     let has_cl = req.headers.has("content-length")
@@ -1170,30 +2731,77 @@ func read_request(src: Source, srv: Server) -> Parsed or error
     else if version == "HTTP/1.0" and text.contains(conn_h, "keep-alive")
         close = false
     end
+    // a route registered as streaming keeps its body on the connection, bounded by max_stream_body
+    var kind = Kind { found: true, streaming: false }
+    if has_te or has_cl
+        kind = route_kind(srv.routes, req)
+    end
+    let expects = text.lower(req.headers.get("expect", "")) == "100-continue"
     var announced = 0
+    var declared: long = 0
     if has_te
         if text.lower(text.trim(req.headers["transfer-encoding"])) != "chunked"
             return refuse(501, "unsupported Transfer-Encoding")
         end
         announced = -1
+        declared = -1
     else if has_cl
         match text.parse_long(text.trim(req.headers["content-length"]))
             ok(n) ->
                 if n < 0
                     return refuse(400, "bad Content-Length")
                 end
-                if n > srv.max_body
+                if n > srv.max_body and not kind.streaming
                     return refuse(413, "request body too large")
                 end
-                announced = int(n)
+                declared = n
+                announced = 1
+                if n == 0
+                    announced = 0
+                end
             err(e) -> return refuse(400, "bad Content-Length")
         end
     end
-    if announced != 0 and text.lower(req.headers.get("expect", "")) == "100-continue"
+    if kind.streaming and announced != 0
+        let reader = BodyReader {
+            src: [src],
+            mode: 1,
+            data: "",
+            pos: 0,
+            left: declared,
+            need_crlf: false,
+            ended: false,
+            total: 0,
+            limit: srv.max_stream_body,
+            timeout: srv.read_timeout,
+            stall: RequestTimeout,
+            line_max: srv.max_line,
+            g: Guard { gen: 0, fired: false },
+            pending: expects,
+            broken: false,
+            owned: false,
+            h2: [],
+            h2c: []
+        }
+        if announced < 0
+            reader.mode = 2
+            reader.left = 0
+        end
+        req.reader = reader
+        return Parsed { done: false, status: 0, msg: "", req: req, close: close, streaming: true }
+    end
+    if expects and announced != 0
+        // the body is wanted only for a request that has a route and passed every limit
+        if not kind.found
+            if allowed(srv.routes, path_segments(req.raw_path)).len > 0
+                return refuse(405, "method not allowed")
+            end
+            return refuse(404, "not found")
+        end
         try src.send("HTTP/1.1 100 Continue\r\n\r\n")
     end
     if announced > 0
-        req.body = try src.exact(announced)
+        req.body = try src.exact(int(declared))
     else if announced < 0
         var pieces: []text = []
         var total = 0
@@ -1236,36 +2844,937 @@ func read_request(src: Source, srv: Server) -> Parsed or error
         end
         req.body = text.join(pieces, "")
     end
-    return Parsed { done: false, status: 0, msg: "", req: req, close: close }
+    req.reader = text_reader(req.body)
+    return Parsed { done: false, status: 0, msg: "", req: req, close: close, streaming: false }
 end
 
 // ---------------------------------------------------------------------------
 // Writing a response
 // ---------------------------------------------------------------------------
 
-func render(res: Response, head_only: bool, keep: bool) -> text
+func has_line_break(s: text) -> bool
+    for i in 0..s.len
+        let b = int(s.byte(i))
+        if b == 13 or b == 10
+            return true
+        end
+    end
+    return false
+end
+
+// The name of a header whose name or value holds a CR or LF, or "" when all are fine.
+func unsafe_header(res: Response) -> text
+    for k, v in res.headers
+        if has_line_break(k) or has_line_break(v)
+            return k
+        end
+    end
+    for line in res.cookies
+        if has_line_break(line)
+            return "Set-Cookie"
+        end
+    end
+    return ""
+end
+
+// The status line and headers. `length` is the Content-Length to announce (-1: none) and `chunked`
+// adds `Transfer-Encoding: chunked`. A 101 response keeps its own `Connection` and `Upgrade`
+// headers (the producer takes the connection over).
+func head_text(res: Response, keep: bool, length: long, chunked: bool) -> text
     var parts: []text = []
     parts.add("HTTP/1.1 {res.status} {reason(res.status)}\r\n")
+    let upgrade = res.status == 101
     for k, v in res.headers
         let lk = text.lower(k)
-        if lk != "content-length" and lk != "connection"
+        if lk != "content-length" and lk != "transfer-encoding" and (upgrade or lk != "connection")
             parts.add("{k}: {v}\r\n")
         end
     end
-    let bodyless = res.status < 200 or res.status == 204 or res.status == 304
-    if not bodyless
-        parts.add("Content-Length: {res.body.len}\r\n")
+    for line in res.cookies
+        parts.add("Set-Cookie: {line}\r\n")
     end
-    if keep
-        parts.add("Connection: keep-alive\r\n")
-    else
-        parts.add("Connection: close\r\n")
+    if length >= 0
+        parts.add("Content-Length: {length}\r\n")
+    end
+    if chunked
+        parts.add("Transfer-Encoding: chunked\r\n")
+    end
+    if not upgrade
+        if keep
+            parts.add("Connection: keep-alive\r\n")
+        else
+            parts.add("Connection: close\r\n")
+        end
     end
     parts.add("\r\n")
-    if not head_only and not bodyless
-        parts.add(res.body)
-    end
     return text.join(parts, "")
+end
+
+func render(res: Response, head_only: bool, keep: bool) -> text
+    let bodyless = res.status < 200 or res.status == 204 or res.status == 304
+    var length: long = -1
+    if not bodyless
+        length = long(res.body.len)
+    end
+    let head = head_text(res, keep, length, false)
+    if head_only or bodyless
+        return head
+    end
+    return head + res.body
+end
+
+// ---------------------------------------------------------------------------
+// Streamed responses
+// ---------------------------------------------------------------------------
+
+// Where a streamed response is written: `write` puts a piece on the connection at once (one chunk
+// when the response is chunked), serialised so that two tasks writing (a producer and the heartbeat
+// of a server-sent events stream) never interleave their pieces.
+#[shared]
+pub type Writer = record
+    // Sends raw bytes to the peer: the server's version waits at most `write_timeout` and fails
+    // once the server is stopping.
+    out: func(text) -> error
+    // 0: as it is (close-delimited, or after an upgrade); 1: chunked; 2: counted (Content-Length).
+    mode: int
+    declared: long
+    sent: long
+    busy: bool
+    // A write failed: nothing more can be sent.
+    dead: bool
+    // The producer returned: nothing more may be sent.
+    done: bool
+    // When the last write finished (`task.now()`), for heartbeats.
+    last: long
+    heartbeat: long
+    // The connection's reader, for a producer that takes the connection over (an upgrade): its
+    // buffer still holds bytes the client sent after the request.
+    src: []Source
+    // Like `out` but it still works once the server is stopping: for the close frame of a WebSocket.
+    force: func(text) -> error
+    // The server's counters (empty for a writer that is not the server's): a WebSocket watches
+    // `stopped` to say goodbye with the close code 1001.
+    halt: []Stats
+end
+
+// A `Writer` over any function that sends text (a test, or another transport): what is written is
+// passed on as it is, without chunk framing.
+pub func writer_to(f: func(text) -> error) -> Writer
+    return Writer { out: f, mode: 0, declared: -1, sent: 0, busy: false, dead: false, done: false, last: task.now(), heartbeat: 0, src: [], force: f, halt: [] }
+end
+
+// The idle time, in milliseconds, after which a server-sent events stream on this writer gets a
+// `: ping` comment (0: none). The server sets it from `sse_heartbeat`.
+pub func (w: Writer) set_heartbeat(ms: long)
+    w.heartbeat = ms
+end
+
+// True once a write has failed or the response is over: stop producing.
+pub func (w: Writer) closed() -> bool
+    return w.dead or w.done
+end
+
+// Takes the writer for one write, waiting for the task that has it.
+func (w: Writer) acquire() -> error
+    while w.busy
+        await sleep(1)
+    end
+    if w.dead
+        return error(errors.Closed, "the connection is closed")
+    end
+    if w.done
+        return error(errors.Closed, "the response is over")
+    end
+    w.busy = true
+    return
+end
+
+func hex_of(n: int) -> text
+    if n == 0
+        return "0"
+    end
+    var digits: []long = []
+    var v = n
+    while v > 0
+        let d = v % 16
+        if d < 10
+            digits.add(long(48 + d))
+        else
+            digits.add(long(87 + d))
+        end
+        v = v / 16
+    end
+    var out: []long = []
+    var i = digits.len - 1
+    while i >= 0
+        out.add(digits[i])
+        i -= 1
+    end
+    return crypto.from_bytes(out)
+end
+
+// Sends `data` now: one chunk on a chunked response. An empty text sends nothing. The error says
+// the peer is gone or too slow (`write_timeout`), the server is stopping, or the response has a
+// `Content-Length` that this would exceed; a producer should return it.
+pub func (w: Writer) write(data: text) -> error
+    if data.len == 0
+        return
+    end
+    return w.send_via(data, w.out)
+end
+
+// `write` through `f` (`out`, or `force` for the close frame of a WebSocket).
+func (w: Writer) send_via(data: text, f: func(text) -> error) -> error
+    try w.acquire()
+    if w.mode == 2 and w.sent + long(data.len) > w.declared
+        w.dead = true
+        w.busy = false
+        return error(errors.InvalidInput, "the response writes more than its Content-Length of {w.declared} bytes")
+    end
+    var framed = data
+    if w.mode == 1
+        framed = hex_of(data.len) + "\r\n" + data + "\r\n"
+    end
+    var failure: error? = nil
+    match f(framed)
+        ok -> w.sent += long(data.len)
+        err(e) -> failure = e
+    end
+    w.last = task.now()
+    if failure != nil
+        w.dead = true
+        w.busy = false
+        return failure
+    end
+    w.busy = false
+    return
+end
+
+// Data is never held back: there is nothing to flush. (Kept so that a producer can say so, and for
+// transports that buffer.)
+pub func (w: Writer) flush() -> error
+    return
+end
+
+// A response whose body is written by `producer` after the head has been sent: pieces go out as
+// `producer` writes them (`Transfer-Encoding: chunked`, or the `Content-Length` you set with
+// `with_header`). The producer runs as a task of the connection and may wait (`await sleep(...)`,
+// channels); when it returns without error the response ends cleanly, when it returns an error the
+// connection is closed without the final chunk so the client sees the body cut short. Middleware
+// runs before the producer and sees `res.is_stream()` and an empty `res.body`.
+pub func stream(status: int, content_type: text, producer: func(Writer) -> error) -> Response
+    var h: Map<text, text> = {}
+    h["Content-Type"] = content_type
+    return Response { status: status, headers: h, cookies: [], body: "", streaming: true, producer: producer }
+end
+
+// ---------------------------------------------------------------------------
+// Server-sent events
+// ---------------------------------------------------------------------------
+
+// What a `web.sse` producer writes events with.
+#[shared]
+pub type EventWriter = record
+    w: Writer
+end
+
+// The line break characters of event fields are rejected: they would end the field.
+func no_line_break(what: text, s: text) -> error
+    if has_line_break(s)
+        return error(errors.InvalidInput, "{what} of a server-sent event cannot contain a line break")
+    end
+    return
+end
+
+// Every line of `data` as a `data:` field (a CR, LF or CRLF ends a line).
+func data_lines(data: text) -> text
+    var out: []text = []
+    var start = 0
+    var i = 0
+    while i < data.len
+        let b = int(data.byte(i))
+        if b == 13 or b == 10
+            out.add("data: " + data.__raw_slice(start, i) + "\n")
+            if b == 13 and i + 1 < data.len and int(data.byte(i + 1)) == 10
+                i += 1
+            end
+            start = i + 1
+        end
+        i += 1
+    end
+    out.add("data: " + data.__raw_slice(start, data.len) + "\n")
+    return text.join(out, "")
+end
+
+// The text of an event: `event: name` when `name` is not empty, a `data:` line per line of `data`,
+// and the blank line that ends it.
+func event_text(name: text, data: text) -> text
+    var head = ""
+    if name.len > 0
+        head = "event: " + name + "\n"
+    end
+    return head + data_lines(data) + "\n"
+end
+
+// An event with only data (the client's `message` event). Lines of `data` become `data:` lines.
+pub func (e: EventWriter) event(data: text) -> error
+    return e.w.write(event_text("", data))
+end
+
+// An event with a name (the client listens with `addEventListener(name, ...)`). An error of kind
+// `InvalidInput`, with nothing written, when `name` has a line break.
+pub func (e: EventWriter) named(name: text, data: text) -> error
+    try no_line_break("the name", name)
+    return e.w.write(event_text(name, data))
+end
+
+// Sets the client's last event id (it comes back as `Last-Event-ID` when it reconnects).
+pub func (e: EventWriter) id(value: text) -> error
+    try no_line_break("the id", value)
+    return e.w.write("id: " + value + "\n\n")
+end
+
+// Tells the client how long to wait before it reconnects, in milliseconds.
+pub func (e: EventWriter) retry(ms: long) -> error
+    return e.w.write("retry: {ms}\n\n")
+end
+
+// A comment line: ignored by the client, it keeps the connection alive.
+pub func (e: EventWriter) comment(note: text) -> error
+    try no_line_break("a comment", note)
+    return e.w.write(": " + note + "\n\n")
+end
+
+// True once the client has gone or the server is stopping: stop producing.
+pub func (e: EventWriter) closed() -> bool
+    return e.w.closed()
+end
+
+// Writes `: ping` whenever nothing was written for the heartbeat time.
+func heartbeat_loop(w: Writer)
+    while not w.closed()
+        let idle = task.now() - w.last
+        if idle >= w.heartbeat
+            var gone = false
+            match w.write(": ping\n\n")
+                ok -> gone = false
+                err(e) -> gone = true
+            end
+            if gone
+                return
+            end
+        else
+            await sleep(w.heartbeat - idle)
+        end
+    end
+end
+
+// A server-sent events response (`text/event-stream`): `producer` receives an `EventWriter`. While
+// it writes nothing for the server's `sse_heartbeat` (15 s by default) a `: ping` comment is sent
+// so proxies do not cut the connection.
+pub func sse(producer: func(EventWriter) -> error) -> Response
+    var res = stream(200, "text/event-stream", func(w)
+        if w.heartbeat > 0
+            spawn heartbeat_loop(w)
+        end
+        return producer(EventWriter { w: w })
+    end)
+    res.headers["Cache-Control"] = "no-cache"
+    res.headers["X-Accel-Buffering"] = "no"
+    return res
+end
+
+// The `Last-Event-ID` header a reconnecting client sends, or `nil`.
+pub func (r: Request) last_event_id() -> text?
+    return r.header("last-event-id")
+end
+
+// ---------------------------------------------------------------------------
+// Sending files
+// ---------------------------------------------------------------------------
+
+// The extension of the last path component, lower-cased, without the dot ("" when it has none).
+func extension_of(path: text) -> text
+    var dot = -1
+    for i in 0..path.len
+        let b = int(path.byte(i))
+        if b == 46
+            dot = i
+        end
+        if b == 47 or b == 92
+            dot = -1
+        end
+    end
+    if dot < 0
+        return ""
+    end
+    return ascii_lower(path.__raw_slice(dot + 1, path.len))
+end
+
+// The `Content-Type` `send_file` uses for a path, from its extension: html, htm, css, js, json, txt,
+// png, jpg, jpeg, gif, svg, pdf, wasm, zip and woff2; `application/octet-stream` for the rest.
+pub func content_type_for(path: text) -> text
+    let ext = extension_of(path)
+    if ext == "html" or ext == "htm"
+        return "text/html; charset=utf-8"
+    end
+    if ext == "css"
+        return "text/css; charset=utf-8"
+    end
+    if ext == "js"
+        return "text/javascript; charset=utf-8"
+    end
+    if ext == "json"
+        return "application/json"
+    end
+    if ext == "txt"
+        return "text/plain; charset=utf-8"
+    end
+    if ext == "png"
+        return "image/png"
+    end
+    if ext == "jpg" or ext == "jpeg"
+        return "image/jpeg"
+    end
+    if ext == "gif"
+        return "image/gif"
+    end
+    if ext == "svg"
+        return "image/svg+xml"
+    end
+    if ext == "pdf"
+        return "application/pdf"
+    end
+    if ext == "wasm"
+        return "application/wasm"
+    end
+    if ext == "zip"
+        return "application/zip"
+    end
+    if ext == "woff2"
+        return "font/woff2"
+    end
+    return "application/octet-stream"
+end
+
+// A device name Windows opens as a device whatever the extension (`NUL`, `con.txt`, `COM1`, ...).
+func is_device_name(seg: text) -> bool
+    var stem = seg
+    let dot = text.index_of(seg, ".")
+    if dot >= 0
+        stem = seg.__raw_slice(0, dot)
+    end
+    let up = text.upper(trim_blank(stem))
+    if up == "CON" or up == "PRN" or up == "AUX" or up == "NUL"
+        return true
+    end
+    if up.len == 4 and (text.starts_with(up, "COM") or text.starts_with(up, "LPT"))
+        let d = int(up.byte(3))
+        return d >= 49 and d <= 57
+    end
+    return false
+end
+
+// Joins a path taken from a request to the directory `root` and refuses what would leave it: an
+// error of kind `InvalidInput` for a `..` segment that climbs above `root`, an absolute path (a
+// leading `/` or `\`), a `:` (drive letters and alternate streams), a control character (NUL
+// included), a segment made only of dots and spaces (Windows reads `.. ` as `..`) and a Windows
+// device name (`NUL`, `COM1`). Both `/` and `\` separate segments on every system, so what is safe on
+// Windows is safe everywhere. `.` segments and doubled separators are dropped and `a/../b` is
+// resolved, so the result is `root` followed by the cleaned path. Symbolic links inside `root` are
+// not looked at.
+pub func safe_join(root: text, relative: text) -> text or error
+    for i in 0..relative.len
+        let b = int(relative.byte(i))
+        if b < 32 or b == 127
+            return error(errors.InvalidInput, "the path has a control character")
+        end
+        if b == 58
+            return error(errors.InvalidInput, "the path has a ':' (a drive letter or a stream name)")
+        end
+    end
+    if relative.len > 0 and (int(relative.byte(0)) == 47 or int(relative.byte(0)) == 92)
+        return error(errors.InvalidInput, "the path is absolute")
+    end
+    var kept: []text = []
+    var start = 0
+    for i in 0..relative.len + 1
+        if i == relative.len or int(relative.byte(i)) == 47 or int(relative.byte(i)) == 92
+            let seg = relative.__raw_slice(start, i)
+            start = i + 1
+            if seg.len == 0 or seg == "."
+                continue
+            end
+            if seg == ".."
+                if kept.len == 0
+                    return error(errors.InvalidInput, "the path leaves the directory")
+                end
+                var shorter: []text = []
+                for k in 0..kept.len - 1
+                    shorter.add(kept[k])
+                end
+                kept = shorter
+                continue
+            end
+            var only_dots = true
+            for k in 0..seg.len
+                let c = int(seg.byte(k))
+                if c != 46 and c != 32
+                    only_dots = false
+                end
+            end
+            if only_dots
+                return error(errors.InvalidInput, "the path has a segment of dots and spaces")
+            end
+            if is_device_name(seg)
+                return error(errors.InvalidInput, "the path names a device")
+            end
+            kept.add(seg)
+        end
+    end
+    var base = root
+    while base.len > 1 and (int(base.byte(base.len - 1)) == 47 or int(base.byte(base.len - 1)) == 92)
+        base = base.__raw_slice(0, base.len - 1)
+    end
+    if kept.len == 0
+        return base
+    end
+    if base.len == 0
+        return text.join(kept, "/")
+    end
+    return base + "/" + text.join(kept, "/")
+end
+
+// What a `Range` header asks for.
+type ByteRange = record
+    // 0: no usable range (send the whole file), 1: one range, 2: not satisfiable
+    kind: int
+    first: long
+    last: long
+end
+
+// A number of at most 18 digits, or -1.
+func range_number(s: text) -> long
+    if s.len == 0 or s.len > 18
+        return -1
+    end
+    var n: long = 0
+    for i in 0..s.len
+        let d = int(s.byte(i))
+        if d < 48 or d > 57
+            return -1
+        end
+        n = n * 10 + long(d - 48)
+    end
+    return n
+end
+
+// `Range: bytes=a-b`, `a-` and `-n` against a file of `size` bytes. A malformed header and one with
+// several ranges are ignored (kind 0); a range that starts past the end is not satisfiable (kind 2).
+func parse_range(header: text, size: long) -> ByteRange
+    let none = ByteRange { kind: 0, first: 0, last: 0 }
+    let unsatisfiable = ByteRange { kind: 2, first: 0, last: 0 }
+    let h = trim_blank(header)
+    if not text.starts_with(ascii_lower(h), "bytes=")
+        return none
+    end
+    let spec = trim_blank(h.__raw_slice(6, h.len))
+    if text.contains(spec, ",")
+        return none
+    end
+    let dash = text.index_of(spec, "-")
+    if dash < 0
+        return none
+    end
+    let a = trim_blank(spec.__raw_slice(0, dash))
+    let b = trim_blank(spec.__raw_slice(dash + 1, spec.len))
+    if a.len == 0
+        let n = range_number(b)
+        if n < 0
+            return none
+        end
+        if n == 0 or size == 0
+            return unsatisfiable
+        end
+        if n >= size
+            return ByteRange { kind: 1, first: 0, last: size - 1 }
+        end
+        return ByteRange { kind: 1, first: size - n, last: size - 1 }
+    end
+    let first = range_number(a)
+    if first < 0
+        return none
+    end
+    if b.len == 0
+        if first >= size
+            return unsatisfiable
+        end
+        return ByteRange { kind: 1, first: first, last: size - 1 }
+    end
+    var last = range_number(b)
+    if last < 0 or last < first
+        return none
+    end
+    if first >= size
+        return unsatisfiable
+    end
+    if last >= size
+        last = size - 1
+    end
+    return ByteRange { kind: 1, first: first, last: last }
+end
+
+// Writes `len` bytes of the file, from where the reader stands, in pieces of at most 64 KiB.
+func copy_file(w: Writer, r: fs.Reader, len: long) -> error
+    var left = len
+    while left > 0
+        var n = 65536
+        if left < 65536
+            n = int(left)
+        end
+        let piece = try await r.read(n)
+        if piece.len == 0
+            return error(errors.UnexpectedEof, "the file got shorter while it was sent")
+        end
+        try w.write(piece)
+        left -= long(piece.len)
+    end
+    return
+end
+
+func send_range(w: Writer, path: text, first: long, len: long) -> error
+    let r = try await fs.open(path)
+    r.offset = first
+    var failed = false
+    var why = ""
+    match copy_file(w, r, len)
+        ok -> failed = false
+        err(e) ->
+            failed = true
+            why = e.message
+    end
+    await r.close()
+    if failed
+        return error(errors.Io, why)
+    end
+    return
+end
+
+// Streams the file at `path` (read in 64 KiB pieces, never whole) with `Content-Length`,
+// `Accept-Ranges: bytes` and a `Content-Type` by extension (`content_type_for`). A `Range` request
+// for one satisfiable range is answered `206` with `Content-Range`, an unsatisfiable one `416`; a
+// malformed or multiple range is ignored and the whole file sent. On `HEAD` only the headers go.
+// A file that is not there is an error of kind `NotFound`. The path is used as it is: build it with
+// `web.safe_join` when it comes from a request.
+pub func send_file(req: Request, path: text) -> Response or error
+    let size = try await fs.size(path)
+    var range = ByteRange { kind: 0, first: 0, last: 0 }
+    if req.method == Get or req.method == Head
+        range = parse_range(req.header("range") ?? "", size)
+    end
+    if range.kind == 2
+        var r = text(416, "range not satisfiable")
+        r.headers["Content-Range"] = "bytes */{size}"
+        r.headers["Accept-Ranges"] = "bytes"
+        return r
+    end
+    var first: long = 0
+    var len = size
+    var status = 200
+    if range.kind == 1
+        first = range.first
+        len = range.last - range.first + 1
+        status = 206
+    end
+    var res = stream(status, content_type_for(path), func(w)
+        return send_range(w, path, first, len)
+    end)
+    res.headers["Content-Length"] = "{len}"
+    res.headers["Accept-Ranges"] = "bytes"
+    if status == 206
+        res.headers["Content-Range"] = "bytes {range.first}-{range.last}/{size}"
+    end
+    return res
+end
+
+// ---------------------------------------------------------------------------
+// Uploads to disk
+// ---------------------------------------------------------------------------
+
+// Limits of `save_form`: bytes per file and for all files together, parts, bytes per text field.
+pub type SaveOptions = record
+    pub max_file: long
+    pub max_total: long
+    pub max_parts: int
+    pub max_field: int
+end
+
+pub func save_options() -> SaveOptions
+    return SaveOptions { max_file: 67108864, max_total: 268435456, max_parts: 128, max_field: 1048576 }
+end
+
+// The state of one `save_form`: the part of the body that was read and not used yet, and the files
+// made so far (to delete them when something fails).
+#[shared]
+type Saver = record
+    reader: BodyReader
+    win: text
+    eof: bool
+    files: []text
+    open: []fs.Writer
+    // bytes of file data written so far, all files together
+    total: long
+end
+
+// Brings in the next piece of the body.
+func (s: Saver) more() -> error
+    let p = try s.reader.read(65536)
+    if p.len == 0
+        s.eof = true
+    else
+        s.win = s.win + p
+    end
+    return
+end
+
+// Whether the `--boundary` that ends at `q` is a whole delimiter line: 1 yes (the closing `--`, or
+// blanks and a CRLF), 0 no, -1 not known yet (the text stops too soon).
+func delimiter_state(w: text, q: int) -> int
+    if q >= w.len
+        return -1
+    end
+    if int(w.byte(q)) == 45
+        if q + 1 >= w.len
+            return -1
+        end
+        if int(w.byte(q + 1)) == 45
+            return 1
+        end
+        return 0
+    end
+    var i = q
+    while i < w.len and is_blank(int(w.byte(i)))
+        i += 1
+    end
+    if i >= w.len
+        return -1
+    end
+    if int(w.byte(i)) != 13
+        return 0
+    end
+    if i + 1 >= w.len
+        return -1
+    end
+    if int(w.byte(i + 1)) == 10
+        return 1
+    end
+    return 0
+end
+
+// Where the next `CRLF--boundary` delimiter line is in `w`: `state` 1 with its position in `pos`;
+// 0 when there is none; -1 when one starts at `pos` and more text is needed to tell.
+type Located = record
+    state: int
+    pos: int
+end
+
+func find_boundary(w: text, delim: text) -> Located
+    var from = 0
+    while true
+        let j = text.index_from(w, delim, from)
+        if j < 0
+            return Located { state: 0, pos: 0 }
+        end
+        let st = delimiter_state(w, j + delim.len)
+        if st != 0
+            return Located { state: st, pos: j }
+        end
+        from = j + 1
+    end
+    return Located { state: 0, pos: 0 }
+end
+
+// Deletes what a failed `save_form` wrote: closes the file in progress first (Windows cannot delete
+// an open file), then removes every file made.
+func discard_files(s: Saver)
+    for w in s.open
+        match await w.close()
+            ok -> s.total = s.total
+            err(e) -> s.total = s.total
+        end
+    end
+    s.open = []
+    for p in s.files
+        match await fs.remove(p)
+            ok -> s.total = s.total
+            err(e) -> s.total = s.total
+        end
+    end
+    s.files = []
+end
+
+// Reads one part's body up to its delimiter, handing the data to `sink` in pieces; the window keeps
+// only what could still be the start of a delimiter. The delimiter itself is consumed.
+func part_body(s: Saver, delim: text, sink: func(text) -> error) -> error
+    while true
+        let f = find_boundary(s.win, delim)
+        if f.state == 1
+            try sink(s.win.__raw_slice(0, f.pos))
+            s.win = s.win.__raw_slice(f.pos + delim.len, s.win.len)
+            return
+        end
+        if s.eof
+            return error(errors.InvalidInput, "the multipart body ends before its closing boundary")
+        end
+        if f.state == -1
+            try sink(s.win.__raw_slice(0, f.pos))
+            s.win = s.win.__raw_slice(f.pos, s.win.len)
+        else
+            let hold = delim.len - 1
+            if s.win.len > hold
+                let cut = s.win.len - hold
+                try sink(s.win.__raw_slice(0, cut))
+                s.win = s.win.__raw_slice(cut, s.win.len)
+            end
+        end
+        try s.more()
+    end
+    return
+end
+
+// The parts of a multipart body, files written to `dir` as they arrive.
+func save_parts(s: Saver, boundary: text, dir: text, opts: SaveOptions) -> Form or error
+    let delim = "\r\n--" + boundary
+    var form = Form { fields: [], uploads: [] }
+    // the text before the first delimiter is skipped; a CRLF in front makes the first delimiter
+    // look like every other one
+    s.win = "\r\n"
+    var skipped = 0
+    while true
+        let f = find_boundary(s.win, delim)
+        if f.state == 1
+            s.win = s.win.__raw_slice(f.pos + delim.len, s.win.len)
+            break
+        end
+        if s.eof
+            return error(errors.InvalidInput, "the multipart body has no opening boundary")
+        end
+        if f.state == -1
+            skipped += f.pos
+            s.win = s.win.__raw_slice(f.pos, s.win.len)
+        else
+            let hold = delim.len - 1
+            if s.win.len > hold
+                skipped += s.win.len - hold
+                s.win = s.win.__raw_slice(s.win.len - hold, s.win.len)
+            end
+        end
+        if skipped > 65536
+            return error(errors.InvalidInput, "the multipart body has no opening boundary")
+        end
+        try s.more()
+    end
+    var count = 0
+    while true
+        // after `--boundary`: `--` ends the body, otherwise blanks and a CRLF end the line
+        var st = delimiter_state(s.win, 0)
+        while st == -1 and not s.eof
+            try s.more()
+            st = delimiter_state(s.win, 0)
+        end
+        if st != 1
+            return error(errors.InvalidInput, "the multipart body has a malformed boundary line")
+        end
+        if has_at(s.win, 0, "--")
+            return form
+        end
+        var at = 0
+        while int(s.win.byte(at)) != 13
+            at += 1
+        end
+        s.win = s.win.__raw_slice(at + 2, s.win.len)
+        // the headers of the part
+        var head = ""
+        while true
+            if has_at(s.win, 0, "\r\n")
+                s.win = s.win.__raw_slice(2, s.win.len)
+                break
+            end
+            let he = text.index_of(s.win, "\r\n\r\n")
+            if he >= 0
+                head = s.win.__raw_slice(0, he)
+                s.win = s.win.__raw_slice(he + 4, s.win.len)
+                break
+            end
+            if s.win.len > 16384 or s.eof
+                return error(errors.InvalidInput, "the multipart part has no complete headers")
+            end
+            try s.more()
+        end
+        let info = try part_info(head)
+        count += 1
+        if count > opts.max_parts
+            return error(TooLarge, "the form has more than {opts.max_parts} parts")
+        end
+        if not info.is_file
+            let kept = Kept { pieces: [], total: 0, limit: opts.max_field }
+            try part_body(s, delim, func(p)
+                kept.total += p.len
+                if kept.total > opts.max_field
+                    return error(TooLarge, "the field '{info.name}' is longer than {opts.max_field} bytes")
+                end
+                kept.pieces.add(p)
+                return
+            end)
+            form.fields.add(FormField { name: info.name, value: text.join(kept.pieces, "") })
+            continue
+        end
+        // a file: written under a random name, never the client's
+        let path = dir + "/" + crypto.hex(try crypto.random(8))
+        let w = try await fs.create(path)
+        s.files.add(path)
+        s.open.add(w)
+        let size = Kept { pieces: [], total: 0, limit: 0 }
+        try part_body(s, delim, func(p)
+            size.total += p.len
+            s.total += long(p.len)
+            if long(size.total) > opts.max_file
+                return error(TooLarge, "the file '{info.raw}' is larger than {opts.max_file} bytes")
+            end
+            if s.total > opts.max_total
+                return error(TooLarge, "the files are larger than {opts.max_total} bytes together")
+            end
+            try await w.write(p)
+            return
+        end)
+        try await w.close()
+        s.open = []
+        form.uploads.add(FormFile { name: info.name, filename: safe_filename(info.decoded), raw_filename: info.raw, content_type: info.content_type, data: "", path: path, size: long(size.total) })
+    end
+    return form
+end
+
+// Parses a streamed `multipart/form-data` request (a route registered with `post_stream`) while it
+// arrives: each file part is written to a new file in `dir` (which must exist) named by 16 random
+// hexadecimal characters, never the client's name (that one, cleaned, is `filename`), and the
+// returned `Form` has `path` and `size` in each upload instead of `data`. Text fields stay in
+// memory. Any error, including a limit (`web.TooLarge`, so the client gets 413), a malformed body or
+// a connection that closed, deletes the files already written. A request that is not
+// `multipart/form-data` is a `web.UnsupportedMedia` error.
+pub func save_form(req: Request, dir: text, opts: SaveOptions) -> Form or error
+    let ps = header_params(req.header("content-type") ?? "")
+    if ascii_lower(ps[0].value) != "multipart/form-data"
+        return error(UnsupportedMedia, "the body must be multipart/form-data")
+    end
+    let boundary = try boundary_of(ps)
+    let s = Saver { reader: req.reader, win: "", eof: false, files: [], open: [], total: 0 }
+    match save_parts(s, boundary, dir, opts)
+        ok(f) -> return f
+        err(e) ->
+            discard_files(s)
+            return e
+    end
+    return error(errors.Other, "unreachable")
 end
 
 // ---------------------------------------------------------------------------
@@ -1277,6 +3786,8 @@ type Context = record
     srv: Server
     entry: Handler
     stats: Stats
+    // The HTTP/2 connections (see h2conn.zila).
+    reg: H2Registry
 end
 
 func sent_ok(src: Source, data: text) -> bool
@@ -1287,22 +3798,187 @@ func sent_ok(src: Source, data: text) -> bool
     return false
 end
 
-func reply(src: Source, g: Guard, srv: Server, res: Response, head_only: bool, keep: bool) -> bool
+func reply(src: Source, g: Guard, srv: Server, res0: Response, head_only: bool, keep: bool) -> bool
+    // a header value with a line break could forge headers: the answer is a 500 and a log line
+    var res = res0
+    let bad = unsafe_header(res0)
+    if bad.len > 0
+        srv.log("web: refusing a response header with a line break: {bad}")
+        res = text(500, "internal error")
+    end
     arm(src.conn, g, srv.write_timeout, true)
     let ok = sent_ok(src, render(res, head_only, keep))
     disarm(g)
     return ok
 end
 
-func serve(conn: net.Conn, cx: Context)
-    serve_loop(conn, cx)
-    cx.stats.open -= 1
-    await conn.close()
+// A Writer function for one connection: each write waits at most `write_timeout` (the peer must
+// keep reading; there is no limit on the whole stream) and fails once the server is stopping.
+func conn_out(src: Source, g: Guard, srv: Server, stats: Stats) -> func(text) -> error
+    return guarded_out(src, g, srv.write_timeout, [stats])
 end
 
-func serve_loop(conn: net.Conn, cx: Context)
+// The write function of a connection: each write waits at most `ms`, and it fails at once when the
+// server in `stop` (empty: none) is stopping.
+func guarded_out(src: Source, g: Guard, ms: long, stop: []Stats) -> func(text) -> error
+    return func(data)
+        if stop.len > 0 and stop[0].stopped
+            return error(errors.Unavailable, "the server is stopping")
+        end
+        arm(src.conn, g, ms, true)
+        let sent = sent_ok(src, data)
+        let fired = g.fired
+        disarm(g)
+        if not sent
+            if fired
+                return error(errors.Timeout, "the peer did not read for {ms} ms")
+            end
+            return error(errors.Closed, "the connection is closed")
+        end
+        return
+    end
+end
+
+// The Content-Length a streamed response declares in its headers: -1 when it has none, -2 when the
+// value is not a number.
+func declared_length(res: Response) -> long
+    for k, v in res.headers
+        if text.lower(k) == "content-length"
+            match text.parse_long(text.trim(v))
+                ok(n) ->
+                    if n >= 0
+                        return n
+                    end
+                    return -2
+                err(e) -> return -2
+            end
+        end
+    end
+    return -1
+end
+
+// Sends a streamed response: the head, then whatever the producer writes. True when the connection
+// can serve another request: the producer finished without error and the body was framed (chunked
+// or counted), and the client did not ask to close.
+func serve_stream(src: Source, g: Guard, cx: Context, req: Request, res: Response, keep0: bool) -> bool
     let srv = cx.srv
-    let src = plain_source(conn)
+    let bad = unsafe_header(res)
+    if bad.len > 0 or declared_length(res) == -2
+        srv.log("web: refusing a streamed response with a bad header: {bad}")
+        return reply(src, g, srv, text(500, "internal error"), req.method == Head, keep0) and keep0
+    end
+    return stream_response(conn_out(src, g, srv, cx.stats), src, srv, req, res, keep0, guarded_out(src, g, srv.write_timeout, []), [cx.stats])
+end
+
+// The head and the body of a streamed response through `out` (the connection's write function).
+func stream_response(out: func(text) -> error, src: Source, srv: Server, req: Request, res: Response, keep0: bool, force: func(text) -> error, halt: []Stats) -> bool
+    let declared = declared_length(res)
+    let upgrade = res.status == 101
+    let bodyless = res.status < 200 or res.status == 204 or res.status == 304
+    var mode = 0
+    if upgrade or bodyless
+        mode = 0
+    else if declared >= 0
+        mode = 2
+    else if req.version == "HTTP/1.1" and keep0
+        mode = 1
+    end
+    // a body that ends when the connection closes cannot keep the connection
+    let keep = keep0 and (mode == 1 or mode == 2 or (bodyless and not upgrade))
+    let w = Writer {
+        out: out,
+        mode: mode,
+        declared: declared,
+        sent: 0,
+        busy: false,
+        dead: false,
+        done: false,
+        last: task.now(),
+        heartbeat: srv.sse_heartbeat,
+        src: [src],
+        force: force,
+        halt: halt
+    }
+    var length: long = -1
+    if mode == 2
+        length = declared
+    end
+    var sent_head = true
+    match w.out(head_text(res, keep, length, mode == 1))
+        ok -> sent_head = true
+        err(e) -> sent_head = false
+    end
+    if not sent_head
+        return false
+    end
+    if req.method == Head or (bodyless and not upgrade)
+        return keep
+    end
+    var failed = false
+    var why = ""
+    match res.producer(w)
+        ok -> failed = false
+        err(e) ->
+            failed = true
+            why = e.message
+    end
+    // no write may start from here on; one in progress (a heartbeat) finishes first
+    while w.busy
+        await sleep(1)
+    end
+    w.done = true
+    if failed
+        srv.log("web: {req.method.name()} {req.path}: the stream ended with an error: {why}")
+        return false
+    end
+    if w.dead or upgrade
+        return false
+    end
+    if mode == 2 and w.sent != declared
+        srv.log("web: {req.method.name()} {req.path}: the response declared {declared} bytes and wrote {w.sent}")
+        return false
+    end
+    if mode == 1
+        match w.out("0\r\n\r\n")
+            ok -> return keep
+            err(e) -> return false
+        end
+    end
+    return keep
+end
+
+func serve(conn: net.Conn, cx: Context)
+    if cx.srv.tlscfg.len == 0
+        serve_loop(plain_source(conn), cx)
+        cx.stats.open -= 1
+        await conn.close()
+        return
+    end
+    // the handshake runs here, in the connection's own task, so a stalled one holds nothing but
+    // this connection; read_timeout cancels it (tls.accept closes the socket when it fails)
+    let g = Guard { gen: 0, fired: false }
+    arm(conn, g, cx.srv.read_timeout, true)
+    let r = await tls.accept(conn, cx.srv.tlscfg[0])
+    disarm(g)
+    match r
+        ok(t) ->
+            let src = Source { conn: t.raw, secure: [t], buf: bufio.input() }
+            if cx.srv.http2 and t.protocol() == "h2"
+                // the connection is closed by the HTTP/2 writer task
+                serve_h2_conn(src, cx)
+                cx.stats.open -= 1
+                return
+            end
+            serve_loop(src, cx)
+            cx.stats.open -= 1
+            await src.close()
+        err(e) -> cx.stats.open -= 1
+    end
+end
+
+func serve_loop(src: Source, cx: Context)
+    let srv = cx.srv
+    let conn = src.conn
     let g = Guard { gen: 0, fired: false }
     while not cx.stats.stopped
         // wait for the first byte of the next request (idle) ...
@@ -1349,9 +4025,25 @@ func serve_loop(conn: net.Conn, cx: Context)
                 end
                 res = srv.mapper(e)
         end
-        let keep = not parsed.close
-        if not reply(src, g, srv, res, req.method == Head, keep) or not keep
-            return
+        let keep0 = not parsed.close
+        if res.streaming
+            var go_on = serve_stream(src, g, cx, req, res, keep0)
+            if go_on and parsed.streaming
+                go_on = drain_body(req.reader, 65536)
+            end
+            if not go_on
+                return
+            end
+        else
+            // what a streaming route's handler left unread is dropped, up to 64 KiB
+            var reusable = true
+            if parsed.streaming
+                reusable = drain_body(req.reader, 65536)
+            end
+            let keep = keep0 and reusable
+            if not reply(src, g, srv, res, req.method == Head, keep) or not keep
+                return
+            end
         end
     end
 end
@@ -1370,14 +4062,47 @@ end
 #[shared]
 pub type Running = record
     pub port: long
+    // "https" when the server uses TLS (`tls(...)`), "http" otherwise.
+    pub scheme: text
     listener: net.Listener
     stats: Stats
+    reg: H2Registry
 end
 
-// Stops accepting connections. Connections that are open finish their current request.
+// Stops accepting connections. Connections that are open finish their current request; an HTTP/2
+// connection sends GOAWAY, refuses new streams and closes once its running streams have ended, or
+// after `Server.stop_grace` milliseconds.
 pub func (r: Running) stop()
     r.stats.stopped = true
+    h2_stop_all(r.reg)
     r.listener.cancel()
+end
+
+// Once the server has stopped and its connections are gone, releases the TLS configuration (on
+// Windows that deletes the private key's entry in the user's key container).
+func release_tls(cx: Context)
+    if cx.srv.tlscfg.len == 0
+        return
+    end
+    while cx.stats.open > 0
+        await sleep(50)
+    end
+    var cfg = cx.srv.tlscfg[0]
+    cfg.drop()
+end
+
+func scheme_of(s: Server) -> text
+    if s.tlscfg.len > 0
+        return "https"
+    end
+    return "http"
+end
+
+func refuse_bad_tls(s: Server) -> error
+    if s.bad.len > 0
+        return error(errors.InvalidInput, s.bad)
+    end
+    return
 end
 
 func accept_loop(listener: net.Listener, cx: Context)
@@ -1400,23 +4125,35 @@ func accept_loop(listener: net.Listener, cx: Context)
     end
 end
 
+func serve_until_stopped(listener: net.Listener, cx: Context)
+    accept_loop(listener, cx)
+    release_tls(cx)
+end
+
 func context_of(s: Server) -> Context
-    return Context { srv: s, entry: build_entry(s), stats: Stats { open: 0, stopped: false } }
+    return Context { srv: s, entry: build_entry(s), stats: Stats { open: 0, stopped: false }, reg: H2Registry { conns: {}, next: 1 } }
 end
 
 // Starts listening and serving in the background, then returns (use `Running.port` when the
 // port was 0, and `Running.stop()` to stop). The routes and middleware are fixed at this point.
-pub func (s: Server) start() -> Running or error
+pub func (s0: Server) start() -> Running or error
+    var s = s0
+    try refuse_bad_tls(s)
+    try fit_alpn(ref s)
     let listener = try await net.listen_on(s.host, s.port)
     let cx = context_of(s)
-    spawn accept_loop(listener, cx)
-    return Running { port: listener.port, listener: listener, stats: cx.stats }
+    spawn serve_until_stopped(listener, cx)
+    return Running { port: listener.port, scheme: scheme_of(s), listener: listener, stats: cx.stats, reg: cx.reg }
 end
 
 // Listens and serves until the program ends.
-pub func (s: Server) run() -> error
+pub func (s0: Server) run() -> error
+    var s = s0
+    try refuse_bad_tls(s)
+    try fit_alpn(ref s)
     let listener = try await net.listen_on(s.host, s.port)
-    accept_loop(listener, context_of(s))
+    let cx = context_of(s)
+    serve_until_stopped(listener, cx)
     return
 end
 
@@ -1427,6 +4164,8 @@ end
 pub type ClientResponse = record
     pub status: int
     pub headers: Map<text, text>
+    // The `Set-Cookie` lines of the response, one entry each (`headers` joins them with `, `).
+    pub cookies: []text
     pub body: text
 end
 
@@ -1445,10 +4184,21 @@ pub type ClientOptions = record
     pub max_response: int
     pub timeout: long
     pub max_redirects: int
+    // A cookie jar (`web.jar()`): `Set-Cookie` answers are stored in it and matching cookies are
+    // sent on every request, redirects included. `nil` (the default): no cookies are kept.
+    pub jar: Jar?
+    // A PEM file with the certificate authority to trust for `https://` ("": the system's trust
+    // store). A private CA for a test server goes here; the host name is still checked.
+    pub ca_file: text
+    // Offer HTTP/2 (`h2`, then `http/1.1`) through ALPN for `https://` URLs in `request`,
+    // `request_with`, `get`, `post` and `post_json`, and speak it when the server selects it: one
+    // request per connection, no multiplexing. A server that selects `http/1.1` is served as
+    // before. `false` (the default): only `http/1.1` is offered, as always.
+    pub http2: bool
 end
 
 pub func client_options() -> ClientOptions
-    return ClientOptions { max_response: 16777216, timeout: 30000, max_redirects: 5 }
+    return ClientOptions { max_response: 16777216, timeout: 30000, max_redirects: 5, jar: nil, ca_file: "", http2: false }
 end
 
 type Url = record
@@ -1521,9 +4271,13 @@ func url_text(u: Url) -> text
     return "{scheme}://{u.host}:{u.port}{u.target}"
 end
 
-func open_source(u: Url) -> Source or error
+func open_source(u: Url, ca_file: text, http2: bool = false) -> Source or error
     if u.secure
-        let t = try await tls.connect(u.host, u.port)
+        var protos: []text = []
+        if http2
+            protos = ["h2", "http/1.1"]
+        end
+        let t = try await tls.connect_with(u.host, u.port, tls.Options { alpn: protos, require_alpn: false, ca_file: ca_file })
         return Source { conn: t.raw, secure: [t], buf: bufio.input() }
     end
     let c = try await net.connect(u.host, u.port)
@@ -1572,6 +4326,7 @@ func exchange(src: Source, opts: ClientOptions, method: Method, u: Url, headers:
     // status line (interim 1xx responses are skipped)
     var status = 100
     var head_headers: Map<text, text> = {}
+    var head_cookies: []text = []
     while status >= 100 and status < 200
         let first = try src.line(8192)
         if first.over
@@ -1583,6 +4338,7 @@ func exchange(src: Source, opts: ClientOptions, method: Method, u: Url, headers:
         end
         status = try text.parse_int(sp[1])
         head_headers = {}
+        head_cookies = []
         var head_bytes = 0
         while true
             let l = try src.line(65536)
@@ -1602,6 +4358,9 @@ func exchange(src: Source, opts: ClientOptions, method: Method, u: Url, headers:
             end
             let name = text.lower(l.text.slice(0, colon))
             let value = text.trim(l.text.slice(colon + 1, l.text.len))
+            if name == "set-cookie"
+                head_cookies.add(value)
+            end
             if head_headers.has(name)
                 head_headers[name] = head_headers[name] + ", " + value
             else
@@ -1633,8 +4392,18 @@ func exchange(src: Source, opts: ClientOptions, method: Method, u: Url, headers:
                     return error(errors.InvalidInput, "bad chunk size '{sz.text}'")
                 end
                 if n == 0
+                    // the last chunk proves the body is complete: a TLS peer that drops the
+                    // connection without close_notify before the trailer ends changes nothing
                     while true
-                        let t = try src.line(65536)
+                        var t = Line { text: "", over: false }
+                        match src.line(65536)
+                            ok(l) -> t = l
+                            err(e) ->
+                                if missing_close_notify(e)
+                                    break
+                                end
+                                return e
+                        end
                         if t.over or t.text.len == 0
                             break
                         end
@@ -1672,18 +4441,26 @@ func exchange(src: Source, opts: ClientOptions, method: Method, u: Url, headers:
             out = src.buf.take_all()
         end
     end
-    return ClientResponse { status: status, headers: head_headers, body: out }
+    return ClientResponse { status: status, headers: head_headers, cookies: head_cookies, body: out }
+end
+
+// The exchange the connection's protocol calls for: HTTP/2 when ALPN selected `h2`, else HTTP/1.1.
+func exchange_any(src: Source, opts: ClientOptions, method: Method, u: Url, headers: Map<text, text>, body: text) -> ClientResponse or error
+    if src.secure.len > 0 and src.secure[0].protocol() == "h2"
+        return try h2_client_conn(src, opts, method, u, headers, body)
+    end
+    return try exchange(src, opts, method, u, headers, body)
 end
 
 // One request with its timer; closes the connection.
 func request_once(opts: ClientOptions, method: Method, u: Url, headers: Map<text, text>, body: text) -> ClientResponse or error
-    let src = try open_source(u)
+    let src = try open_source(u, opts.ca_file, opts.http2)
     let g = Guard { gen: 0, fired: false }
     arm(src.conn, g, opts.timeout, true)
-    let result = exchange(src, opts, method, u, headers, body)
+    let result = exchange_any(src, opts, method, u, headers, body)
     let timed_out = g.fired
     disarm(g)
-    await src.conn.close()
+    await src.close()
     if timed_out
         return error(errors.Timeout, "the request to {u.host} timed out")
     end
@@ -1740,8 +4517,20 @@ pub func request_with(opts: ClientOptions, method: Method, url: text, headers: M
     var m = method
     var b = body
     var hops = 0
+    let jarred = opts.jar != nil
+    let jr = opts.jar ?? jar()
     while true
-        let res = try request_once(opts, m, u, headers, b)
+        var hs = headers
+        if jarred
+            hs = with_jar_cookies(headers, cookie_header_for(jr, u, task.now()))
+        end
+        let res = try request_once(opts, m, u, hs, b)
+        if jarred
+            let date = res.headers.get("date", "")
+            for line in res.cookies
+                store_cookie(jr, u, line, date, task.now())
+            end
+        end
         let loc = res.header("location") ?? ""
         let redirect = res.status == 301 or res.status == 302 or res.status == 303 or res.status == 307 or res.status == 308
         if not redirect or loc.len == 0
@@ -1794,6 +4583,318 @@ pub func post_json(url: text, body: text) -> ClientResponse or error
 end
 
 // ---------------------------------------------------------------------------
+// The cookie jar of the client
+// ---------------------------------------------------------------------------
+
+// One stored cookie. `domain` is "" for a host-only cookie, which matches `host` exactly; `deadline`
+// is a `task.now()` time in milliseconds, -1 for a session cookie.
+type JarEntry = record
+    name: text
+    value: text
+    host: text
+    domain: text
+    path: text
+    secure: bool
+    deadline: long
+    order: int
+end
+
+// The cookies a client keeps between requests: give one to `ClientOptions.jar`. The program owns
+// it (there is no global jar); it is shared by every call it is given to, redirects included.
+#[shared]
+pub type Jar = record
+    entries: []JarEntry
+    seq: int
+end
+
+// An empty jar.
+pub func jar() -> Jar
+    return Jar { entries: [], seq: 0 }
+end
+
+// The number of cookies the jar holds (some may have expired and not been dropped yet).
+pub func (j: Jar) len() -> int
+    return j.entries.len
+end
+
+// Forgets every cookie.
+pub func (j: Jar) clear()
+    j.entries = []
+end
+
+// What a `Set-Cookie` line said.
+type SetCookie = record
+    ok: bool
+    name: text
+    value: text
+    domain: text
+    path: text
+    secure: bool
+    has_max_age: bool
+    max_age: long
+    expires: long
+end
+
+func parse_set_cookie(line: text) -> SetCookie
+    var sc = SetCookie { ok: false, name: "", value: "", domain: "", path: "", secure: false, has_max_age: false, max_age: 0, expires: -1 }
+    let pieces = text.split(line, ";")
+    if pieces.len == 0
+        return sc
+    end
+    let first = text.trim(pieces[0])
+    let eq = text.index_of(first, "=")
+    if eq <= 0
+        return sc
+    end
+    sc.name = text.trim(first.slice(0, eq))
+    if sc.name.len == 0
+        return sc
+    end
+    sc.value = unquote(text.trim(first.slice(eq + 1, first.len)))
+    sc.ok = true
+    for i in 1..pieces.len
+        let a = text.trim(pieces[i])
+        var key = text.lower(a)
+        var val = ""
+        let e = text.index_of(a, "=")
+        if e >= 0
+            key = text.lower(text.trim(a.slice(0, e)))
+            val = text.trim(a.slice(e + 1, a.len))
+        end
+        if key == "secure"
+            sc.secure = true
+        else if key == "domain"
+            sc.domain = val
+        else if key == "path"
+            sc.path = val
+        else if key == "max-age"
+            match text.parse_long(val)
+                ok(n) ->
+                    sc.has_max_age = true
+                    sc.max_age = n
+                err(e2) -> sc.has_max_age = sc.has_max_age
+            end
+        else if key == "expires"
+            match parse_http_date(val)
+                ok(t) -> sc.expires = t
+                err(e2) -> sc.expires = sc.expires
+            end
+        end
+    end
+    return sc
+end
+
+func is_ip_text(s: text) -> bool
+    if text.contains(s, ":")
+        return true
+    end
+    for i in 0..s.len
+        let b = int(s.byte(i))
+        if (b < 48 or b > 57) and b != 46
+            return false
+        end
+    end
+    return s.len > 0
+end
+
+// Whether `host` is `domain` or a subdomain of it (never for an IP address host).
+func domain_match(host: text, domain: text) -> bool
+    if host == domain
+        return true
+    end
+    if is_ip_text(host)
+        return false
+    end
+    return host.len > domain.len and text.ends_with(host, "." + domain)
+end
+
+func request_path(target: text) -> text
+    let q = text.index_of(target, "?")
+    if q >= 0
+        return target.slice(0, q)
+    end
+    return target
+end
+
+// RFC 6265, 5.1.4: the directory of the request path.
+func default_path(target: text) -> text
+    let p = request_path(target)
+    if p.len == 0 or int(p.byte(0)) != 47
+        return "/"
+    end
+    var i = p.len - 1
+    while i > 0 and int(p.byte(i)) != 47
+        i -= 1
+    end
+    if i <= 0
+        return "/"
+    end
+    return p.slice(0, i)
+end
+
+func path_match(req_path: text, cookie_path: text) -> bool
+    if req_path == cookie_path
+        return true
+    end
+    if not text.starts_with(req_path, cookie_path)
+        return false
+    end
+    if text.ends_with(cookie_path, "/")
+        return true
+    end
+    return int(req_path.byte(cookie_path.len)) == 47
+end
+
+// Stores one `Set-Cookie` line received from `u`. `date` is the `Date` header of the response
+// (or ""): it turns an absolute `Expires` into a lifetime, because the library has no wall clock.
+// Without it, an `Expires` before the year 2000 deletes the cookie and a later one is ignored (a
+// session cookie). A cookie is refused when its `Domain` has no dot, is an IP address or does not
+// cover the host. Returns whether the line was accepted (a deletion is accepted).
+func store_cookie(j: Jar, u: Url, line: text, date: text, now: long) -> bool
+    let sc = parse_set_cookie(line)
+    if not sc.ok
+        return false
+    end
+    let host = text.lower(u.host)
+    var domain = ""
+    if sc.domain.len > 0
+        var d = text.lower(sc.domain)
+        if text.starts_with(d, ".")
+            d = d.slice(1, d.len)
+        end
+        if not text.contains(d, ".") or text.ends_with(d, ".") or is_ip_text(d)
+            return false
+        end
+        if not domain_match(host, d)
+            return false
+        end
+        domain = d
+    end
+    var path = sc.path
+    if path.len == 0 or int(path.byte(0)) != 47
+        path = default_path(u.target)
+    end
+    var deadline: long = -1
+    var drop = false
+    if sc.has_max_age
+        if sc.max_age <= 0
+            drop = true
+        else
+            deadline = now + sc.max_age * 1000
+        end
+    else if sc.expires >= 0
+        var known = false
+        match parse_http_date(date)
+            ok(sent) ->
+                known = true
+                if sc.expires <= sent
+                    drop = true
+                else
+                    deadline = now + (sc.expires - sent) * 1000
+                end
+            err(e) -> known = false
+        end
+        if not known and sc.expires < 946684800
+            drop = true
+        end
+    end
+    var keep: []JarEntry = []
+    for e in j.entries
+        let live = e.deadline < 0 or e.deadline > now
+        let same = e.name == sc.name and e.domain == domain and e.path == path and (domain.len > 0 or e.host == host)
+        if live and not same
+            keep.add(e)
+        end
+    end
+    if not drop
+        j.seq += 1
+        keep.add(JarEntry { name: sc.name, value: sc.value, host: host, domain: domain, path: path, secure: sc.secure, deadline: deadline, order: j.seq })
+    end
+    j.entries = keep
+    return true
+end
+
+// The value of the `Cookie` header for a request to `u`: the cookies that match its host, path and
+// scheme and have not expired, longest path first, then oldest first. "" when none match.
+func cookie_header_for(j: Jar, u: Url, now: long) -> text
+    let host = text.lower(u.host)
+    let rp = request_path(u.target)
+    var hits: []JarEntry = []
+    for e in j.entries
+        if e.deadline >= 0 and e.deadline <= now
+            continue
+        end
+        if e.secure and not u.secure
+            continue
+        end
+        if e.domain.len > 0
+            if not domain_match(host, e.domain)
+                continue
+            end
+        else if e.host != host
+            continue
+        end
+        if not path_match(rp, e.path)
+            continue
+        end
+        hits.add(e)
+    end
+    // insertion sort: few cookies
+    var i = 1
+    while i < hits.len
+        let x = hits[i]
+        var k = i - 1
+        while k >= 0 and (hits[k].path.len < x.path.len or (hits[k].path.len == x.path.len and hits[k].order > x.order))
+            hits[k + 1] = hits[k]
+            k -= 1
+        end
+        hits[k + 1] = x
+        i += 1
+    end
+    var parts: []text = []
+    for e in hits
+        parts.add("{e.name}={e.value}")
+    end
+    return text.join(parts, "; ")
+end
+
+// Stores a `Set-Cookie` line that came with the response to a request for `url` (a jar is filled
+// this way by the client itself; call it to seed one by hand or to test matching). Returns whether
+// the line was accepted. A bad URL stores nothing.
+pub func (j: Jar) store(url: text, set_cookie: text) -> bool
+    match parse_url(url)
+        ok(u) -> return store_cookie(j, u, set_cookie, "", task.now())
+        err(e) -> return false
+    end
+    return false
+end
+
+// The `Cookie` header value the client would send to `url` ("" when no cookie matches).
+pub func (j: Jar) cookie_header(url: text) -> text
+    match parse_url(url)
+        ok(u) -> return cookie_header_for(j, u, task.now())
+        err(e) -> return ""
+    end
+    return ""
+end
+
+// The request headers plus the jar's cookies (joined to a `Cookie` header the caller set).
+func with_jar_cookies(headers: Map<text, text>, value: text) -> Map<text, text>
+    if value.len == 0
+        return headers
+    end
+    var out = headers
+    for k, v in headers
+        if text.lower(k) == "cookie"
+            out[k] = v + "; " + value
+            return out
+        end
+    end
+    out["Cookie"] = value
+    return out
+end
+
+// ---------------------------------------------------------------------------
 // Streaming responses
 // ---------------------------------------------------------------------------
 
@@ -1801,12 +4902,14 @@ end
 type Head = record
     status: int
     headers: Map<text, text>
+    cookies: []text
 end
 
 func read_head(src: Source) -> Head or error
     var status = 100
     var hs: Map<text, text> = {}
-    while status >= 100 and status < 200
+    var cs: []text = []
+    while status >= 100 and status < 200 and status != 101
         let first = try src.line(8192)
         if first.over
             return error(errors.InvalidInput, "the status line is too long")
@@ -1817,6 +4920,7 @@ func read_head(src: Source) -> Head or error
         end
         status = try text.parse_int(sp[1])
         hs = {}
+        cs = []
         while true
             let l = try src.line(65536)
             if l.over
@@ -1831,6 +4935,9 @@ func read_head(src: Source) -> Head or error
             end
             let name = text.lower(l.text.slice(0, colon))
             let value = text.trim(l.text.slice(colon + 1, l.text.len))
+            if name == "set-cookie"
+                cs.add(value)
+            end
             if hs.has(name)
                 hs[name] = hs[name] + ", " + value
             else
@@ -1838,7 +4945,7 @@ func read_head(src: Source) -> Head or error
             end
         end
     end
-    return Head { status: status, headers: hs }
+    return Head { status: status, headers: hs, cookies: cs }
 end
 
 // The body of a response, piece by piece: each chunk of a chunked body, each read of a body
@@ -1897,19 +5004,32 @@ end
 // and a body only for a response that is not 2xx (an error message is small and wanted whole).
 // No redirects are followed. `opts.timeout` limits the whole exchange; an error returned by
 // `on_piece` stops it and closes the connection.
-pub func stream(opts: ClientOptions, method: Method, url: text, headers: Map<text, text>, body: text, on_piece: func(text) -> error) -> ClientResponse or error
+pub func stream_pieces(opts: ClientOptions, method: Method, url: text, headers: Map<text, text>, body: text, on_piece: func(text) -> error) -> ClientResponse or error
     let u = try parse_url(url)
-    let src = try open_source(u)
+    let src = try open_source(u, opts.ca_file)
     let g = Guard { gen: 0, fired: false }
     arm(src.conn, g, opts.timeout, true)
     var hs: Map<text, text> = {}
+    var cs: []text = []
     var status = 0
     var failed: error? = nil
     var out = ""
-    match send_and_read_head(src, method, u, headers, body)
+    let jarred = opts.jar != nil
+    let jr = opts.jar ?? jar()
+    var sent_headers = headers
+    if jarred
+        sent_headers = with_jar_cookies(headers, cookie_header_for(jr, u, task.now()))
+    end
+    match send_and_read_head(src, method, u, sent_headers, body, true)
         ok(h) ->
             status = h.status
             hs = h.headers
+            cs = h.cookies
+            if jarred
+                for line in h.cookies
+                    store_cookie(jr, u, line, h.headers.get("date", ""), task.now())
+                end
+            end
         err(e) -> failed = e
     end
     if failed == nil
@@ -1928,14 +5048,14 @@ pub func stream(opts: ClientOptions, method: Method, url: text, headers: Map<tex
     end
     let timed_out = g.fired
     disarm(g)
-    await src.conn.close()
+    await src.close()
     if timed_out
         return error(errors.Timeout, "the request to {u.host} timed out")
     end
     if failed != nil
         return failed
     end
-    return ClientResponse { status: status, headers: hs, body: out }
+    return ClientResponse { status: status, headers: hs, cookies: cs, body: out }
 end
 
 // The pieces of a body that is kept whole (an error body), up to a limit.
@@ -1954,7 +5074,7 @@ func keep_piece(k: Kept, p: text) -> error
     return
 end
 
-func send_and_read_head(src: Source, method: Method, u: Url, headers: Map<text, text>, body: text) -> Head or error
+func send_and_read_head(src: Source, method: Method, u: Url, headers: Map<text, text>, body: text, close: bool) -> Head or error
     var parts: []text = []
     parts.add("{method.name()} {u.target} HTTP/1.1\r\n")
     var have: Map<text, bool> = {}
@@ -1971,7 +5091,9 @@ func send_and_read_head(src: Source, method: Method, u: Url, headers: Map<text, 
     if not have.has("user-agent")
         parts.add("User-Agent: zila-web\r\n")
     end
-    parts.add("Connection: close\r\n")
+    if close
+        parts.add("Connection: close\r\n")
+    end
     for k, v in headers
         let lk = text.lower(k)
         if lk != "connection" and lk != "content-length"
@@ -1985,4 +5107,1108 @@ func send_and_read_head(src: Source, method: Method, u: Url, headers: Map<text, 
     parts.add(body)
     try src.send(text.join(parts, ""))
     return read_head(src)
+end
+
+// ---------------------------------------------------------------------------
+// Reading a response as it arrives
+// ---------------------------------------------------------------------------
+
+// The head of a response and a reader for its body (see `web.request_stream`).
+pub type StreamResponse = record
+    pub status: int
+    pub headers: Map<text, text>
+    pub cookies: []text
+    // The body, piece by piece: `reader.read(max)` returns up to `max` bytes (empty text at the
+    // end) and fails when the body is cut short; `reader.close()` closes the connection.
+    pub reader: BodyReader
+end
+
+// A header of the response by name, in any case, or `nil`.
+pub func (r: StreamResponse) header(name: text) -> text?
+    let key = text.lower(name)
+    if r.headers.has(key)
+        return r.headers[key]
+    end
+    return nil
+end
+
+// The reader of a response body that follows the head `h` on `src`. A bad `Content-Length` makes
+// the reader fail on its first read.
+func response_reader(src: Source, opts: ClientOptions, h: Head) -> BodyReader
+    var mode = 3
+    var left: long = 0
+    let te = text.lower(h.headers.get("transfer-encoding", ""))
+    if text.contains(te, "chunked")
+        mode = 2
+    else if h.headers.has("content-length")
+        mode = 1
+        match text.parse_long(text.trim(h.headers["content-length"]))
+            ok(n) -> left = n
+            err(e) -> left = -1
+        end
+    end
+    let r = BodyReader {
+        src: [src],
+        mode: mode,
+        data: "",
+        pos: 0,
+        left: left,
+        need_crlf: false,
+        ended: false,
+        total: 0,
+        limit: 0,
+        timeout: opts.timeout,
+        stall: errors.Timeout,
+        line_max: 8192,
+        g: Guard { gen: 0, fired: false },
+        pending: false,
+        broken: false,
+        owned: true,
+        h2: [],
+        h2c: []
+    }
+    if left < 0 and mode == 1
+        r.broken = true
+    end
+    return r
+end
+
+// Sends a request and returns as soon as the head of the response has been read, with the body as
+// a reader (`resp.reader`): server-sent events, big downloads, answers that arrive in pieces.
+// Redirects are followed first, under the policy of `request_with` (the body of a redirect is not
+// read: its connection is closed). `opts.max_response` does not apply; `opts.timeout` limits the
+// connect-and-head phase and then each read (no data for that long is a `Timeout` error), not the
+// whole body. A body cut short, by a closed connection before the final chunk or before
+// `Content-Length` bytes, makes `read` return an error. Close the reader (`resp.reader.close()`)
+// when you stop before its end; a reader read to its end closes the connection itself.
+pub func request_stream(opts: ClientOptions, method: Method, url: text, headers: Map<text, text>, body: text) -> StreamResponse or error
+    var u = try parse_url(url)
+    var m = method
+    var b = body
+    var hops = 0
+    let jarred = opts.jar != nil
+    let jr = opts.jar ?? jar()
+    while true
+        var hs = headers
+        if jarred
+            hs = with_jar_cookies(headers, cookie_header_for(jr, u, task.now()))
+        end
+        let src = try open_source(u, opts.ca_file)
+        let g = Guard { gen: 0, fired: false }
+        arm(src.conn, g, opts.timeout, true)
+        var failure: error? = nil
+        var head = Head { status: 0, headers: {}, cookies: [] }
+        match send_and_read_head(src, m, u, hs, b, false)
+            ok(h) -> head = h
+            err(e) -> failure = e
+        end
+        let timed_out = g.fired
+        disarm(g)
+        if failure != nil or timed_out
+            await src.close()
+            if timed_out
+                return error(errors.Timeout, "the request to {u.host} timed out")
+            end
+            return failure
+        end
+        if jarred
+            for line in head.cookies
+                store_cookie(jr, u, line, head.headers.get("date", ""), task.now())
+            end
+        end
+        let loc = head.headers.get("location", "")
+        let redirect = head.status == 301 or head.status == 302 or head.status == 303 or head.status == 307 or head.status == 308
+        if redirect and loc.len > 0 and opts.max_redirects != 0
+            await src.close()
+            if hops >= opts.max_redirects
+                return error(errors.Other, "too many redirects (more than {opts.max_redirects}) from {url}")
+            end
+            hops += 1
+            let target = resolve_location(u, loc)
+            if not redirect_allowed(url_text(u), target)
+                return error(errors.PermissionDenied, "refusing to follow the redirect from {url_text(u)} to {target}")
+            end
+            let next = try parse_url(target)
+            if head.status != 307 and head.status != 308 and m != Head
+                m = Get
+                b = ""
+            end
+            u = next
+            continue
+        end
+        if m == Head or bodyless_status(head.status)
+            await src.close()
+            return StreamResponse { status: head.status, headers: head.headers, cookies: head.cookies, reader: text_reader("") }
+        end
+        return StreamResponse { status: head.status, headers: head.headers, cookies: head.cookies, reader: response_reader(src, opts, head) }
+    end
+    return error(errors.Other, "unreachable")
+end
+
+// GET `url` and read the body as it arrives (see `request_stream`).
+pub func get_stream(url: text) -> StreamResponse or error
+    let none: Map<text, text> = {}
+    return try request_stream(client_options(), Get, url, none, "")
+end
+
+// ---------------------------------------------------------------------------
+// WebSocket (RFC 6455)
+// ---------------------------------------------------------------------------
+
+// The kind of the error `recv` returns once the peer has closed the connection (or this side did,
+// or a protocol error ended it); `socket.close_code()` and `close_reason()` say how.
+pub let SocketClosed: ErrorKind = errors.kind("web.SocketClosed") ?? errors.Other
+
+let WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+pub type MessageKind = enum
+    Text
+    Binary
+end
+
+// A whole message: `data` of a `Text` message is valid UTF-8; a `Binary` one holds any bytes.
+pub type Message = record
+    pub kind: MessageKind
+    pub data: text
+end
+
+// What a WebSocket route (`app.websocket_with`) or `web.connect_ws` is configured with.
+pub type SocketOptions = record
+    // Server: other origins that may open a socket, besides the host that serves it (an `Origin`
+    // header that matches neither is a 403; no header at all is accepted). `["*"]` accepts every
+    // origin: DANGEROUS when the socket is authenticated by cookies (cross-site hijacking).
+    pub origins: []text
+    // The subprotocols supported, in preference order (server), or offered (client).
+    pub protocols: []text
+    // The largest message, in bytes, a peer may send (1009 beyond it).
+    pub max_message: int
+    // Milliseconds between pings (0: none) and how long past that without any frame from the peer
+    // the connection is dropped.
+    pub ping_interval: long
+    pub pong_timeout: long
+    // How long `close` waits for the peer's close frame.
+    pub close_timeout: long
+    // Client: extra request headers (authentication, for one), the milliseconds the opening
+    // handshake may take, and the time one write may take.
+    pub headers: Map<text, text>
+    pub timeout: long
+    pub write_timeout: long
+    // Client, `wss://`: a PEM file with the certificate authority to trust ("": the system's store).
+    pub ca_file: text
+end
+
+pub func socket_options() -> SocketOptions
+    return SocketOptions { origins: [], protocols: [], max_message: 1048576, ping_interval: 30000, pong_timeout: 10000, close_timeout: 5000, headers: {}, timeout: 30000, write_timeout: 10000, ca_file: "" }
+end
+
+pub type SocketHandler = func(Request, Socket) -> error
+
+// One side of a WebSocket connection. `recv` reads one task at a time; the send functions may be
+// called from any task, also while another waits in `recv`.
+#[shared]
+pub type Socket = record
+    w: Writer
+    src: Source
+    client: bool
+    max_message: int
+    ping_interval: long
+    pong_timeout: long
+    close_timeout: long
+    proto: text
+    halt: []Stats
+    rg: Guard
+    last_rx: long
+    code: int
+    reason: text
+    sent_close: bool
+    got_close: bool
+    finished: bool
+    dead: bool
+    reading: bool
+    draining: bool
+    timed_out: bool
+    over: bool
+    end_kind: ErrorKind
+    end_msg: text
+end
+
+// ---- UTF-8, incrementally ----
+
+type Utf8 = record
+    need: int
+    lo: int
+    hi: int
+end
+
+func utf8_start() -> Utf8
+    return Utf8 { need: 0, lo: 128, hi: 191 }
+end
+
+// Feeds bytes to the validator; false at the first byte that cannot be part of well-formed UTF-8
+// (RFC 3629: no overlong forms, no surrogates, nothing above U+10FFFF).
+func utf8_feed(ref u: Utf8, data: text) -> bool
+    for i in 0..data.len
+        let b = int(data.byte(i))
+        if u.need == 0
+            if b < 128
+                continue
+            end
+            if b >= 194 and b <= 223
+                u.need = 1
+                u.lo = 128
+                u.hi = 191
+            else if b == 224
+                u.need = 2
+                u.lo = 160
+                u.hi = 191
+            else if b == 237
+                u.need = 2
+                u.lo = 128
+                u.hi = 159
+            else if b >= 225 and b <= 239
+                u.need = 2
+                u.lo = 128
+                u.hi = 191
+            else if b == 240
+                u.need = 3
+                u.lo = 144
+                u.hi = 191
+            else if b == 244
+                u.need = 3
+                u.lo = 128
+                u.hi = 143
+            else if b >= 241 and b <= 243
+                u.need = 3
+                u.lo = 128
+                u.hi = 191
+            else
+                return false
+            end
+        else
+            if b < u.lo or b > u.hi
+                return false
+            end
+            u.need -= 1
+            u.lo = 128
+            u.hi = 191
+        end
+    end
+    return true
+end
+
+func valid_utf8(data: text) -> bool
+    var u = utf8_start()
+    return utf8_feed(ref u, data) and u.need == 0
+end
+
+// ---- frames ----
+
+// `data` with every byte xor-ed with the 4-byte `key` (masking and unmasking are the same).
+func mask_text(data: text, key: text) -> text
+    var parts: []text = []
+    var pos = 0
+    while pos < data.len
+        var stop = pos + 16384
+        if stop > data.len
+            stop = data.len
+        end
+        var bs: []long = []
+        for i in pos..stop
+            bs.add(long(data.byte(i)) bitxor long(key.byte(i % 4)))
+        end
+        parts.add(crypto.from_bytes(bs))
+        pos = stop
+    end
+    return text.join(parts, "")
+end
+
+// One frame as bytes. `key` is the 4-byte masking key of a client frame, or "" for a server frame.
+func encode_frame(op: int, fin: bool, payload: text, key: text) -> text
+    var head: []long = []
+    var b0 = op
+    if fin
+        b0 = b0 bitor 128
+    end
+    head.add(long(b0))
+    var m = 0
+    if key.len == 4
+        m = 128
+    end
+    let n = long(payload.len)
+    if n < 126
+        head.add(long(m) + n)
+    else if n < 65536
+        head.add(long(m + 126))
+        head.add((n >> 8) bitand 255)
+        head.add(n bitand 255)
+    else
+        head.add(long(m + 127))
+        var sh = 56
+        while sh >= 0
+            head.add((n >> sh) bitand 255)
+            sh -= 8
+        end
+    end
+    var body = payload
+    if m != 0
+        for i in 0..4
+            head.add(long(key.byte(i)))
+        end
+        body = mask_text(payload, key)
+    end
+    return crypto.from_bytes(head) + body
+end
+
+// A frame as read: `code` is 0 or the close code that the peer's frame has earned (`why` says why).
+type Frame = record
+    code: int
+    why: text
+    fin: bool
+    op: int
+    data: text
+end
+
+func bad_frame(code: int, why: text) -> Frame
+    return Frame { code: code, why: why, fin: false, op: 0, data: "" }
+end
+
+func valid_peer_code(c: int) -> bool
+    return (c >= 1000 and c <= 1003) or (c >= 1007 and c <= 1011) or (c >= 3000 and c <= 4999)
+end
+
+func valid_close_code(c: int) -> bool
+    return c == 1000 or c == 1001 or c == 1003 or c == 1008 or c == 1011 or (c >= 3000 and c <= 4999)
+end
+
+// `reason` cut to at most `n` bytes at a character boundary.
+func cut_reason(reason: text, n: int) -> text
+    if reason.len <= n
+        return reason
+    end
+    var k = n
+    while k > 0 and (int(reason.byte(k)) bitand 192) == 128
+        k -= 1
+    end
+    return reason.__raw_slice(0, k)
+end
+
+func close_payload(code: int, reason: text) -> text
+    if code == 0
+        return ""
+    end
+    return crypto.from_bytes([long((code >> 8) bitand 255), long(code bitand 255)]) + reason
+end
+
+// ---- the Socket ----
+
+func make_socket(w: Writer, src: Source, client: bool, opts: SocketOptions, proto: text) -> Socket
+    return Socket {
+        w: w,
+        src: src,
+        client: client,
+        max_message: opts.max_message,
+        ping_interval: opts.ping_interval,
+        pong_timeout: opts.pong_timeout,
+        close_timeout: opts.close_timeout,
+        proto: proto,
+        halt: w.halt,
+        rg: Guard { gen: 0, fired: false },
+        last_rx: task.now(),
+        code: 0,
+        reason: "",
+        sent_close: false,
+        got_close: false,
+        finished: false,
+        dead: false,
+        reading: false,
+        draining: false,
+        timed_out: false,
+        over: false,
+        end_kind: errors.Other,
+        end_msg: ""
+    }
+end
+
+// The subprotocol the handshake selected, or "".
+pub func (s: Socket) protocol() -> text
+    return s.proto
+end
+
+// The close code of the peer's close frame (1005 when it had none); 1006 when the connection
+// dropped without one; the code this side sent when it ended the connection for a protocol
+// error; 0 while none of that has happened.
+pub func (s: Socket) close_code() -> int
+    return s.code
+end
+
+// The reason text of the peer's close frame.
+pub func (s: Socket) close_reason() -> text
+    return s.reason
+end
+
+func (s: Socket) end_with(kind: ErrorKind, msg: text)
+    if not s.finished
+        s.finished = true
+        s.end_kind = kind
+        s.end_msg = msg
+    end
+    s.over = true
+end
+
+// The connection failed under a read: what `recv` reports.
+func (s: Socket) lost(e: error) -> error?
+    s.dead = true
+    s.w.dead = true
+    if s.timed_out
+        if s.code == 0
+            s.code = 1006
+        end
+        s.end_with(errors.Timeout, "websocket: no frame arrived for {s.ping_interval + s.pong_timeout} ms")
+    else if s.sent_close or s.got_close
+        s.end_with(SocketClosed, "websocket: the connection closed")
+    else
+        if s.code == 0
+            s.code = 1006
+        end
+        s.end_with(errors.Io, "websocket: the connection dropped without a close frame ({e.message})")
+    end
+    return error(s.end_kind, s.end_msg)
+end
+
+func (s: Socket) pull(n: int) -> text or error
+    match s.src.exact(n)
+        ok(t) -> return t
+        err(e) -> return s.lost(e)
+    end
+    return ""
+end
+
+// Sends a frame (a client masks it). `forced` works while the server is stopping.
+func (s: Socket) emit(op: int, payload: text, forced: bool) -> error
+    var key = ""
+    if s.client
+        key = try crypto.random(4)
+    end
+    let frame = encode_frame(op, true, payload, key)
+    if forced
+        return s.w.send_via(frame, s.w.force)
+    end
+    return s.w.write(frame)
+end
+
+// Sends the close frame, once.
+func (s: Socket) put_close(code: int, reason: text) -> error
+    if s.sent_close
+        return
+    end
+    s.sent_close = true
+    return s.emit(8, close_payload(code, reason), true)
+end
+
+// `put_close` and `emit` for a caller that has nothing to do about a failure (the connection is
+// going away anyway): true when the frame was sent.
+func (s: Socket) tried_close(code: int, reason: text) -> bool
+    match s.put_close(code, reason)
+        ok -> return true
+        err(e) -> return false
+    end
+    return false
+end
+
+func (s: Socket) tried_emit(op: int, payload: text) -> bool
+    match s.emit(op, payload, false)
+        ok -> return true
+        err(e) -> return false
+    end
+    return false
+end
+
+// Reads one frame. `room` is how many more bytes of data message the limit allows.
+func (s: Socket) read_frame(room: int) -> Frame or error
+    let h = try s.pull(2)
+    let b0 = int(h.byte(0))
+    let b1 = int(h.byte(1))
+    let fin = (b0 bitand 128) != 0
+    let op = b0 bitand 15
+    let masked = (b1 bitand 128) != 0
+    var n = long(b1 bitand 127)
+    let control = op >= 8
+    if (b0 bitand 112) != 0
+        return bad_frame(1002, "reserved bits are set")
+    end
+    if (op > 2 and op < 8) or op > 10
+        return bad_frame(1002, "unknown opcode {op}")
+    end
+    if control and (not fin or n > 125)
+        return bad_frame(1002, "a control frame must be whole and at most 125 bytes")
+    end
+    if masked == s.client
+        if s.client
+            return bad_frame(1002, "a server frame must not be masked")
+        end
+        return bad_frame(1002, "a client frame must be masked")
+    end
+    if n == 126
+        let e = try s.pull(2)
+        n = (long(e.byte(0)) << 8) bitor long(e.byte(1))
+    else if n == 127
+        let e = try s.pull(8)
+        if (int(e.byte(0)) bitand 128) != 0
+            return bad_frame(1002, "the length has its high bit set")
+        end
+        n = 0
+        for i in 0..8
+            n = (n << 8) bitor long(e.byte(i))
+        end
+    end
+    if not control and n > long(room)
+        return bad_frame(1009, "the message is larger than max_message ({s.max_message} bytes)")
+    end
+    var key = ""
+    if masked
+        key = try s.pull(4)
+    end
+    var data = ""
+    if n > 0
+        data = try s.pull(int(n))
+    end
+    if masked
+        data = mask_text(data, key)
+    end
+    s.last_rx = task.now()
+    return Frame { code: 0, why: "", fin: fin, op: op, data: data }
+end
+
+// A protocol error: tell the peer why with a close frame, and end the socket.
+func (s: Socket) failed(code: int, why: text) -> error?
+    s.code = code
+    s.tried_close(code, cut_reason(why, 123))
+    s.end_with(SocketClosed, "websocket: closed with {code}: {why}")
+    return error(SocketClosed, s.end_msg)
+end
+
+// Reads a close frame's payload into `code` and `reason`. 0 when well-formed, else the close code
+// that the frame earns.
+func (s: Socket) note_close(data: text) -> int
+    s.got_close = true
+    s.code = 1005
+    s.reason = ""
+    if data.len == 0
+        return 0
+    end
+    if data.len == 1
+        return 1002
+    end
+    let c = (int(data.byte(0)) << 8) bitor int(data.byte(1))
+    if not valid_peer_code(c)
+        return 1002
+    end
+    let r = data.__raw_slice(2, data.len)
+    if not valid_utf8(r)
+        return 1007
+    end
+    s.code = c
+    s.reason = r
+    return 0
+end
+
+func (s: Socket) next_message() -> Message or error
+    var parts: []text = []
+    var kind = Text
+    var started = false
+    var total = 0
+    var u = utf8_start()
+    while true
+        let f = try s.read_frame(s.max_message - total)
+        if f.code != 0
+            return s.failed(f.code, f.why)
+        end
+        if f.op == 8
+            let bad = s.note_close(f.data)
+            if bad != 0
+                return s.failed(bad, "bad close frame")
+            end
+            var echo = 0
+            if s.code != 1005
+                echo = s.code
+            end
+            if not s.sent_close
+                s.tried_close(echo, "")
+            end
+            s.end_with(SocketClosed, "websocket: the peer closed the connection ({s.code})")
+            return error(SocketClosed, s.end_msg)
+        end
+        if f.op == 9
+            s.tried_emit(10, f.data)
+            continue
+        end
+        if f.op == 10
+            continue
+        end
+        if f.op == 0
+            if not started
+                return s.failed(1002, "a continuation frame without a message to continue")
+            end
+        else
+            if started
+                return s.failed(1002, "a new message began before the last one ended")
+            end
+            started = true
+            if f.op == 1
+                kind = Text
+            else
+                kind = Binary
+            end
+        end
+        if kind == Text
+            if not utf8_feed(ref u, f.data)
+                return s.failed(1007, "the text is not valid UTF-8")
+            end
+        end
+        total += f.data.len
+        parts.add(f.data)
+        if f.fin
+            if kind == Text and u.need != 0
+                return s.failed(1007, "the text is not valid UTF-8")
+            end
+            return Message { kind: kind, data: text.join(parts, "") }
+        end
+    end
+    return error(errors.Other, "unreachable")
+end
+
+func (s: Socket) receive() -> Message or error
+    if s.finished
+        return error(s.end_kind, s.end_msg)
+    end
+    if s.reading
+        return error(errors.InvalidInput, "websocket: another task is already waiting in recv")
+    end
+    s.reading = true
+    let r = s.next_message()
+    s.reading = false
+    return r
+end
+
+// The next message, whole (fragments are joined; pings are answered and never shown). Errors:
+// `web.SocketClosed` once the connection is closed in an orderly way (or ended for a protocol
+// error), `Io` when it dropped without a close frame, `Timeout` when the peer went silent for
+// `ping_interval + pong_timeout`. One task at a time may wait here.
+pub func (s: Socket) recv() -> Message or error
+    if s.draining
+        return error(errors.InvalidInput, "websocket: drain() is reading this socket")
+    end
+    return s.receive()
+end
+
+func (s: Socket) usable() -> error
+    if s.sent_close or s.finished or s.dead
+        return error(errors.Closed, "websocket: the socket is closed")
+    end
+    return
+end
+
+// Sends a text message (it must be valid UTF-8: an `InvalidInput` error otherwise).
+pub func (s: Socket) send_text(data: text) -> error
+    try s.usable()
+    if not valid_utf8(data)
+        return error(errors.InvalidInput, "websocket: a text message must be valid UTF-8 (use send_binary)")
+    end
+    return s.emit(1, data, false)
+end
+
+// Sends a binary message.
+pub func (s: Socket) send_binary(data: text) -> error
+    try s.usable()
+    return s.emit(2, data, false)
+end
+
+// A ping (at most 125 bytes of payload); the peer's pong shows only as proof of life.
+pub func (s: Socket) ping(data: text) -> error
+    try s.usable()
+    if data.len > 125
+        return error(errors.InvalidInput, "websocket: a ping carries at most 125 bytes")
+    end
+    return s.emit(9, data, false)
+end
+
+// Waits up to `close_timeout` for the peer's close frame (reading and discarding what comes
+// first), then gives up on the connection.
+func (s: Socket) await_peer_close()
+    if s.got_close or s.dead
+        return
+    end
+    if s.reading
+        // another task reads: it will see the close frame
+        let deadline = task.now() + s.close_timeout
+        while not s.got_close and not s.dead and task.now() < deadline
+            await sleep(5)
+        end
+        if not s.got_close and not s.dead
+            s.src.conn.cancel(false)
+        end
+        return
+    end
+    s.reading = true
+    arm(s.src.conn, s.rg, s.close_timeout, false)
+    var go = true
+    while go and not s.got_close and not s.dead
+        match s.read_frame(s.max_message)
+            ok(f) ->
+                if f.code != 0
+                    go = false
+                else if f.op == 8
+                    s.note_close(f.data)
+                end
+            err(e) -> go = false
+        end
+    end
+    disarm(s.rg)
+    s.reading = false
+end
+
+// Sends a close frame with `code` (1000, 1001, 1003, 1008, 1011 or 3000 to 4999; another code is
+// an `InvalidInput` error and nothing is sent) and `reason` (at most 123 bytes), waits up to
+// `close_timeout` for the peer's close frame, and releases the connection (a client's; the
+// server closes the connection of a socket when the handler returns).
+pub func (s: Socket) close(code: int, reason: text) -> error
+    if not valid_close_code(code)
+        return error(errors.InvalidInput, "websocket: {code} is not a close code that can be sent")
+    end
+    if not s.sent_close and not s.dead
+        try s.put_close(code, cut_reason(reason, 123))
+    end
+    s.await_peer_close()
+    if s.client
+        s.over = true
+        await s.src.close()
+    end
+    return
+end
+
+func drain_loop(s: Socket)
+    while not s.finished
+        match s.receive()
+            ok(m) -> task.yield()
+            err(e) -> return
+        end
+    end
+end
+
+// Reads and discards messages in a task of its own, answering pings and noting the close, for a
+// handler that only sends (it would otherwise never see them, and the connection would be
+// dropped as silent). `recv` cannot be used afterwards.
+pub func (s: Socket) drain()
+    if s.draining
+        return
+    end
+    s.draining = true
+    spawn drain_loop(s)
+end
+
+// Pings every `ping_interval`, drops a silent peer, and says goodbye (1001) when the server stops.
+func monitor(s: Socket)
+    var tick: long = 100
+    if s.ping_interval > 0 and s.ping_interval / 2 < tick
+        tick = s.ping_interval / 2
+        if tick < 5
+            tick = 5
+        end
+    end
+    var next_ping = task.now() + s.ping_interval
+    while not s.over
+        await sleep(tick)
+        if s.over
+            return
+        end
+        if s.halt.len > 0 and s.halt[0].stopped
+            if not s.sent_close
+                s.tried_close(1001, "going away")
+            end
+            s.await_peer_close()
+            return
+        end
+        let now = task.now()
+        if s.ping_interval > 0
+            if now - s.last_rx >= s.ping_interval + s.pong_timeout
+                s.timed_out = true
+                s.dead = true
+                s.src.conn.cancel(false)
+                return
+            end
+            if now >= next_ping
+                next_ping = now + s.ping_interval
+                var gone = false
+                match s.emit(9, "", false)
+                    ok -> gone = false
+                    err(e) -> gone = true
+                end
+                if gone
+                    return
+                end
+            end
+        end
+    end
+end
+
+// The handler is over: close with 1000 (1011 after an error), wait for the peer's answer.
+func (s: Socket) wind_down(failed: bool)
+    if not s.sent_close and not s.dead
+        if failed
+            s.tried_close(1011, "")
+        else
+            s.tried_close(1000, "")
+        end
+    end
+    if s.sent_close
+        s.await_peer_close()
+    end
+    s.over = true
+end
+
+// ---- the server side ----
+
+func header_has(req: Request, name: text, token: text) -> bool
+    for part in text.split(req.headers.get(name, ""), ",")
+        if text.lower(text.trim(part)) == token
+            return true
+        end
+    end
+    return false
+end
+
+func strip_default_port(s: text) -> text
+    if text.ends_with(s, ":80")
+        return s.slice(0, s.len - 3)
+    end
+    if text.ends_with(s, ":443")
+        return s.slice(0, s.len - 4)
+    end
+    return s
+end
+
+// The host and port of an `Origin` value (`https://app.example:8443`), lower-cased, or "".
+func origin_host(origin: text) -> text
+    let i = text.index_of(origin, "://")
+    if i < 0
+        return ""
+    end
+    var rest = text.lower(origin.slice(i + 3, origin.len))
+    let slash = text.index_of(rest, "/")
+    if slash >= 0
+        rest = rest.slice(0, slash)
+    end
+    return strip_default_port(rest)
+end
+
+// Whether the handshake's `Origin` may open the socket: it names the host that was asked, or it
+// is one of `origins`.
+func origin_allowed(origin: text, host: text, origins: []text) -> bool
+    for o in origins
+        if o == "*" or text.lower(o) == text.lower(origin)
+            return true
+        end
+    end
+    let h = origin_host(origin)
+    return h.len > 0 and host.len > 0 and h == strip_default_port(text.lower(host))
+end
+
+// The first of `supported` that the client offered (and that is a token), or "".
+func choose_protocol(offered: text, supported: []text) -> text
+    var names: []text = []
+    for part in text.split(offered, ",")
+        names.add(text.trim(part))
+    end
+    for p in supported
+        if is_token(p) and has_name(names, p)
+            return p
+        end
+    end
+    return ""
+end
+
+func accept_key(key: text) -> text
+    return crypto.base64_encode(crypto.sha1(key + WS_GUID))
+end
+
+// Runs the handler on the upgraded connection (this is the producer of the 101 response).
+func serve_socket(w: Writer, req: Request, opts: SocketOptions, proto: text, h: SocketHandler) -> error
+    let s = make_socket(w, w.src[0], false, opts, proto)
+    spawn monitor(s)
+    var failure: error? = nil
+    match h(req, s)
+        ok -> failure = nil
+        err(e) ->
+            // the error `recv` reported when the connection ended is not a failure of the handler
+            if not (s.finished and e.message == s.end_msg)
+                failure = e
+            end
+    end
+    s.wind_down(failure != nil)
+    return failure
+end
+
+// The built-in handler at the end of the chain of a WebSocket route: validates the handshake and
+// answers `101` with the takeover as its producer, or refuses.
+func ws_handshake(req: Request, opts: SocketOptions, h: SocketHandler) -> Response or error
+    if req.method != Get
+        return error_response(405, "method not allowed").with_header("Allow", "GET")
+    end
+    if not header_has(req, "connection", "upgrade") or not header_has(req, "upgrade", "websocket")
+        return error_response(400, "this route is a WebSocket: it needs Connection: Upgrade and Upgrade: websocket")
+    end
+    let version = text.trim(req.headers.get("sec-websocket-version", ""))
+    if version.len == 0
+        return error_response(400, "missing Sec-WebSocket-Version")
+    end
+    if version != "13"
+        return error_response(426, "unsupported WebSocket version").with_header("Sec-WebSocket-Version", "13")
+    end
+    let key = text.trim(req.headers.get("sec-websocket-key", ""))
+    var key_ok = false
+    match crypto.base64_decode(key)
+        ok(raw) -> key_ok = raw.len == 16
+        err(e) -> key_ok = false
+    end
+    if not key_ok
+        return error_response(400, "Sec-WebSocket-Key must be 16 bytes in base64")
+    end
+    if req.headers.has("origin") and not origin_allowed(req.headers["origin"], req.headers.get("host", ""), opts.origins)
+        return error_response(403, "origin not allowed")
+    end
+    let proto = choose_protocol(req.headers.get("sec-websocket-protocol", ""), opts.protocols)
+    var hs: Map<text, text> = {}
+    hs["Upgrade"] = "websocket"
+    hs["Connection"] = "Upgrade"
+    hs["Sec-WebSocket-Accept"] = accept_key(key)
+    if proto.len > 0
+        hs["Sec-WebSocket-Protocol"] = proto
+    end
+    return Response { status: 101, headers: hs, cookies: [], body: "", streaming: true, producer: func(w)
+        return serve_socket(w, req, opts, proto, h)
+    end }
+end
+
+// A route that upgrades a `GET` to a WebSocket: `h` receives the handshake request and the
+// `Socket`, and the connection is the handler's until it returns (then it is closed with 1000).
+// Routing and the middleware chain run on the handshake request, so a middleware can authenticate
+// or refuse it. The `Origin` header must name this host (use `websocket_with` to allow others).
+pub func (ref s: Server) websocket(pattern: text, h: SocketHandler)
+    s.websocket_with(pattern, socket_options(), h)
+end
+
+pub func (ref s: Server) websocket_with(pattern: text, opts: SocketOptions, h: SocketHandler)
+    let final: Handler = func(req)
+        return ws_handshake(req, opts, h)
+    end
+    s.routes.add(Route { method: Get, pattern: pattern, segs: path_segments(pattern), handler: final, upgrade: true, streaming: false })
+end
+
+// ---- the client ----
+
+func ws_url(url: text) -> Url or error
+    if text.starts_with(url, "ws://")
+        return try parse_url("http://" + url.slice(5, url.len))
+    end
+    if text.starts_with(url, "wss://")
+        return try parse_url("https://" + url.slice(6, url.len))
+    end
+    return bad_url(url, "only ws and wss URLs are supported")
+end
+
+// The opening handshake over `src`; the subprotocol the server chose ("" for none).
+func client_handshake(src: Source, u: Url, opts: SocketOptions) -> text or error
+    let key = crypto.base64_encode(try crypto.random(16))
+    var host = u.host
+    if not ((u.port == 80 and not u.secure) or (u.port == 443 and u.secure))
+        host = "{u.host}:{u.port}"
+    end
+    var parts: []text = []
+    parts.add("GET {u.target} HTTP/1.1\r\n")
+    parts.add("Host: {host}\r\n")
+    parts.add("Upgrade: websocket\r\n")
+    parts.add("Connection: Upgrade\r\n")
+    parts.add("Sec-WebSocket-Key: {key}\r\n")
+    parts.add("Sec-WebSocket-Version: 13\r\n")
+    if opts.protocols.len > 0
+        for p in opts.protocols
+            if not is_token(p)
+                return error(errors.InvalidInput, "websocket: '{p}' is not a subprotocol name")
+            end
+        end
+        parts.add("Sec-WebSocket-Protocol: {text.join(opts.protocols, ", ")}\r\n")
+    end
+    for k, v in opts.headers
+        let lk = text.lower(k)
+        if has_line_break(k) or has_line_break(v)
+            return error(errors.InvalidInput, "websocket: a header with a line break")
+        end
+        if lk != "host" and lk != "upgrade" and lk != "connection" and lk != "sec-websocket-key" and lk != "sec-websocket-version" and lk != "sec-websocket-protocol"
+            parts.add("{k}: {v}\r\n")
+        end
+    end
+    parts.add("\r\n")
+    try src.send(text.join(parts, ""))
+    let head = try read_head(src)
+    if head.status != 101
+        return error(errors.Other, "websocket: the server refused the handshake with status {head.status}")
+    end
+    if not text.contains(text.lower(head.headers.get("upgrade", "")), "websocket")
+        return error(errors.Other, "websocket: the answer has no 'Upgrade: websocket' header (status 101)")
+    end
+    var upgrade_ok = false
+    for part in text.split(head.headers.get("connection", ""), ",")
+        if text.lower(text.trim(part)) == "upgrade"
+            upgrade_ok = true
+        end
+    end
+    if not upgrade_ok
+        return error(errors.Other, "websocket: the answer has no 'Connection: Upgrade' header (status 101)")
+    end
+    if head.headers.get("sec-websocket-accept", "") != accept_key(key)
+        return error(errors.Other, "websocket: the Sec-WebSocket-Accept header is missing or wrong (status 101)")
+    end
+    if head.headers.get("sec-websocket-extensions", "").len > 0
+        return error(errors.Other, "websocket: the server chose an extension that was never offered (Sec-WebSocket-Extensions)")
+    end
+    let chosen = text.trim(head.headers.get("sec-websocket-protocol", ""))
+    if chosen.len > 0 and not has_name(opts.protocols, chosen)
+        return error(errors.Other, "websocket: the server chose a subprotocol that was not offered (Sec-WebSocket-Protocol: {chosen})")
+    end
+    return chosen
+end
+
+// A client socket on an open `src` whose handshake is done.
+func client_socket(src: Source, opts: SocketOptions, proto: text) -> Socket
+    let g = Guard { gen: 0, fired: false }
+    let out = guarded_out(src, g, opts.write_timeout, [])
+    let w = writer_to(out)
+    w.src = [src]
+    let s = make_socket(w, src, true, opts, proto)
+    spawn monitor(s)
+    return s
+end
+
+// Opens a WebSocket to a `ws://` or `wss://` URL (`wss` over `tls`, with the certificate and
+// host name checks that `web.get` has and that cannot be turned off). The answer must be `101`
+// with the right `Sec-WebSocket-Accept`; redirects are not followed. Frames the client sends are
+// masked. Close the socket with `close`.
+pub func connect_ws(url: text, opts: SocketOptions) -> Socket or error
+    let u = try ws_url(url)
+    let src = try open_source(u, opts.ca_file)
+    let g = Guard { gen: 0, fired: false }
+    arm(src.conn, g, opts.timeout, true)
+    let result = client_handshake(src, u, opts)
+    let timed_out = g.fired
+    disarm(g)
+    match result
+        ok(proto) -> return client_socket(src, opts, proto)
+        err(e) ->
+            await src.close()
+            if timed_out
+                return error(errors.Timeout, "websocket: the handshake with {u.host} timed out")
+            end
+            return e
+    end
+    return error(errors.Other, "unreachable")
 end

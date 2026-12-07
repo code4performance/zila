@@ -1,0 +1,101 @@
+// Graceful stop and a peer's GOAWAY (add-web-http2 task 5.3).
+
+func stop(i: int)
+    let cx = contexts[i]
+    cx.stats.stopped = true
+    h2_stop_all(cx.reg)
+end
+
+func main()
+    var app = echo_server()
+    app.stop_grace = 1000
+    var tight = echo_server()
+    tight.stop_grace = 400
+    app.get("/pieces", func(req)
+        return stream(200, "text/plain", func(w)
+            for i in 0..10
+                try w.write("p")
+                await sleep(60)
+            end
+            return
+        end)
+    end)
+
+    // stop with a running stream: GOAWAY at once, new streams refused, the response completes,
+    // then the connection closes
+    var c = fresh(app)
+    put(c, rget(c, 1, "/slow/400"))
+    await sleep(30)
+    stop(0)
+    show("stop", c)
+    print("closed: {c.w.done}")
+    put(c, rget(c, 3, "/users/1"))
+    show("new stream after stop", c)
+    await sleep(400)
+    show("finished", c)
+    await sleep(30)
+    print("closed: {c.w.done}")
+
+    // stop with a stuck stream: closed after stop_grace
+    c = fresh(tight)
+    put(c, rget(c, 1, "/slow/3000"))
+    await sleep(30)
+    stop(1)
+    show("stuck", c)
+    await sleep(200)
+    print("closed after 230 ms: {c.w.done}")
+    await sleep(300)
+    print("closed after 530 ms: {c.w.done}")
+
+    // stop with nothing running closes at once
+    c = fresh(app)
+    stop(2)
+    show("idle connection", c)
+    await sleep(30)
+    print("closed: {c.w.done}")
+
+    // a streamed response stops being written once the server is stopping
+    c = fresh(app)
+    put(c, rget(c, 1, "/pieces"))
+    await sleep(150)
+    stop(3)
+    await sleep(200)
+    let lines = collect(c)
+    var pieces = 0
+    for l in lines
+        if text.starts_with(l, "DATA 1 1 'p'")
+            pieces += 1
+        end
+        if not text.starts_with(l, "DATA")
+            print("stream stop: {l}")
+        end
+    end
+    print("pieces before the stop: {pieces > 0 and pieces < 10}")
+
+    // a peer's GOAWAY: new streams are refused, running ones finish, then the connection closes
+    c = fresh(app)
+    put(c, rget(c, 1, "/slow/400"))
+    await sleep(30)
+    put(c, h2_build_goaway(0, 0, ""))
+    put(c, rget(c, 3, "/users/1"))
+    show("peer goaway", c)
+    print("closed: {c.w.done}")
+    await sleep(400)
+    show("peer goaway, finished", c)
+    await sleep(30)
+    print("closed: {c.w.done}")
+
+    // a peer's GOAWAY on an idle connection closes it
+    c = fresh(app)
+    put(c, h2_build_goaway(0, 0, ""))
+    await sleep(50)
+    print("idle peer goaway, closed: {c.w.done}")
+
+    // a peer's GOAWAY with a stream that never ends: closed after stop_grace as well
+    c = fresh(tight)
+    put(c, rget(c, 1, "/slow/3000"))
+    await sleep(30)
+    put(c, h2_build_goaway(1, 0, ""))
+    await sleep(550)
+    print("stuck peer goaway, closed: {c.w.done}")
+end

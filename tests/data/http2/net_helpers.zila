@@ -1,0 +1,108 @@
+
+// A raw HTTP/2 client over TLS for tests/web.rs: sends and reads frames, nothing is hidden.
+#[shared]
+type H2c = record
+    conn: tls.Conn
+    enc: web.HpackEncoder
+    dec: web.HpackDecoder
+    buf: text
+    proto: text
+end
+
+func h2_open(port: long, offer: []text, ca: text) -> H2c or error
+    let conn = try await tls.connect_with("localhost", port, tls.Options { alpn: offer, require_alpn: false, ca_file: ca })
+    return H2c { conn: conn, enc: web.hpack_encoder(4096, false), dec: web.hpack_decoder(4096, 1000000, 1000000), buf: "", proto: conn.protocol() }
+end
+
+func h2_start(c: H2c) -> error
+    try await c.conn.write(web.h2_preface() + web.h2_build_settings([]))
+    return
+end
+
+func h2_send(c: H2c, data: text) -> error
+    try await c.conn.write(data)
+    return
+end
+
+func h2_headers(c: H2c, id: long, method: text, path: text, extra: []web.HpackField, fin: bool) -> text
+    var fs: []web.HpackField = [web.hpack_field(":method", method), web.hpack_field(":scheme", "https"), web.hpack_field(":path", path), web.hpack_field(":authority", "localhost")]
+    for f in extra
+        fs.add(f)
+    end
+    return web.h2_build_headers(id, web.hpack_encode(ref c.enc, fs), fin, true)
+end
+
+// Acknowledges the server's SETTINGS; a failure is ignored (the server may be closing).
+func h2_ack(c: H2c)
+    match h2_send(c, web.h2_build_settings_ack())
+        ok -> c.proto = c.proto
+        err(e) -> c.proto = c.proto
+    end
+end
+
+// The next frame (waits at most 5 s).
+func h2_next(c: H2c) -> web.H2Frame or error
+    while true
+        let p = try web.h2_parse_frame(c.buf, 0, 16777215)
+        if p.ready
+            c.buf = c.buf.__raw_slice(p.used, c.buf.len)
+            return p.frame
+        end
+        let more = try await timeout(5000, c.conn.read(65536))
+        if more.len == 0
+            return error(errors.UnexpectedEof, "the connection closed")
+        end
+        c.buf = c.buf + more
+    end
+    return error(errors.Other, "unreachable")
+end
+
+// Frames until stream `id` ends: `status body`, or `RST code`, or `GOAWAY code`. SETTINGS are acknowledged.
+func h2_exchange(c: H2c, id: long) -> text or error
+    var status = ""
+    var body = ""
+    while true
+        let f = try h2_next(c)
+        if f.kind == 4 and not f.ack
+            h2_ack(c)
+        else if f.kind == 7
+            return "GOAWAY {web.h2_code_name(f.code)}"
+        else if f.kind == 3 and f.stream == id
+            return "RST {web.h2_code_name(f.code)}"
+        else if f.kind == 1 and f.stream == id
+            for fl in (try web.hpack_decode(ref c.dec, f.data)).fields
+                if fl.name == ":status"
+                    status = fl.value
+                end
+            end
+            if f.end_stream
+                return "{status} {body}"
+            end
+        else if f.kind == 0 and f.stream == id
+            body = body + f.data
+            if f.end_stream
+                return "{status} {body}"
+            end
+        end
+    end
+    return ""
+end
+
+// The stream ids in the order their responses end, for `n` streams.
+func h2_order(c: H2c, n: int) -> text or error
+    var ids: []text = []
+    while ids.len < n
+        let f = try h2_next(c)
+        if f.kind == 4 and not f.ack
+            h2_ack(c)
+        else if f.kind == 1
+            let b = try web.hpack_decode(ref c.dec, f.data)
+            if f.end_stream
+                ids.add("{f.stream}")
+            end
+        else if f.kind == 0 and f.end_stream
+            ids.add("{f.stream}")
+        end
+    end
+    return text.join(ids, " ")
+end

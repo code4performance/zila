@@ -1,0 +1,1704 @@
+// =====================================================================
+// HTTP/2 on the server: one connection (RFC 9113), part of the `web` package.
+//
+// The frame codec is http2.zila and HPACK is hpack.zila; this file is the connection: the reader
+// task, the writer task, the stream table, request and response mapping and flow control. Each
+// request stream runs the server's ordinary handler (`Context.entry`) in its own task.
+//
+//   reader task    parses frames, owns the HPACK decoder and the stream table, starts handler tasks
+//   writer task    takes finished items from a queue (a channel) and writes them to the connection;
+//                  it owns the HPACK encoder, so the order of header blocks is the order on the wire
+//   handler tasks  never touch the connection, only the queue
+//
+// The connection itself is three functions (`fill`, `send`, `close`) given to `h2_serve`, so the
+// whole machine runs over memory in tests (tests/http2.rs) as well as over a TLS connection
+// (`serve_h2_conn`).
+//
+// Extension points for limits and shutdown: `h2_fail` (GOAWAY with a code, then close), `h2_note_reset`
+// (called for every RST_STREAM received), `h2_read_wait` (how long the reader may wait for bytes),
+// `H2Conn.draining` and `H2Conn.goaway_in`, `H2Conn.queued` (bytes waiting for the writer).
+// =====================================================================
+
+package web
+
+use crypto
+use errors
+use task
+use text
+
+// The windows we advertise: per stream (SETTINGS_INITIAL_WINDOW_SIZE) and for the connection
+// (raised from 65535 by a WINDOW_UPDATE at the start).
+let H2_STREAM_WINDOW: long = 1048576
+let H2_CONN_WINDOW: long = 16777216
+// The writer's queue may hold this many bytes before a producer waits.
+let H2_QUEUE_HIGH: long = 524288
+// The dynamic table size we advertise and the largest one our encoder uses.
+let H2_TABLE_SIZE: long = 4096
+let H2_MAX_CONTINUATIONS: int = 32
+// SETTINGS_MAX_FRAME_SIZE we advertise (the protocol default).
+let H2_OUR_FRAME: long = 16384
+// Attack limits (design D7): more than this many RST_STREAM frames within the window, more than
+// this many replies the peer must read (acknowledgements, resets of streams we refused) waiting in
+// the queue, more than this many empty DATA frames in a row on a stream.
+let H2_MAX_RST: int = 200
+let H2_RST_WINDOW: long = 10000
+let H2_MAX_ACKS: int = 100
+let H2_MAX_EMPTY_DATA: int = 10
+
+// What the writer task sends: 0 raw bytes (whole frames), 1 a header block to encode (stream,
+// fields, end_stream), 2 a new encoder table size (size), 3 close the connection.
+type H2Out = record
+    kind: int
+    data: text
+    stream: long
+    fields: []HpackField
+    end_stream: bool
+    size: long
+    // A reply to something the peer sent (acknowledgement, reset of a refused stream): counted
+    // against H2_MAX_ACKS while it waits in the queue.
+    ack: bool
+end
+
+// One request stream. It stays in `H2Conn.streams` until its handler task has ended (a slot of
+// `max_streams` is held until then, not until the peer resets the stream).
+#[shared]
+type H2Stream = record
+    id: long
+    // The request as the headers describe it (the body and reader are filled in when the handler starts).
+    req: Request
+    // A route registered with `post_stream` and friends: the handler starts with the headers and
+    // reads the body from DATA frames as they come.
+    streaming: bool
+    // The handler task (or a rejection) has been started: the stream is not removed by a reset.
+    started: bool
+    // The peer sent END_STREAM.
+    remote_done: bool
+    // Reset by either side: nothing more is sent, reads and writes fail.
+    reset: bool
+    // Incoming DATA is dropped (the stream is being answered with an error before its body is in).
+    discard: bool
+    local_done: bool
+    // What we may still send on this stream, and what the peer may still send to us.
+    send_window: long
+    recv_window: long
+    // Credit not yet returned to the peer.
+    credit: long
+    // `content-length` (-1: none) and the DATA bytes received.
+    expected: long
+    got: long
+    // Received DATA not yet read (`pieces[first..]`, `pending` bytes: streamed routes count these
+    // as unread until the handler reads them; buffered routes join them into `req.body`).
+    pieces: []text
+    first: int
+    pending: long
+    // A task waiting to send (`send_wait`) or to read (`read_wait`) parks on one of these.
+    wake: Channel<int>
+    rwake: Channel<int>
+    send_wait: bool
+    read_wait: bool
+    episode: long
+    repisode: long
+    // Consecutive empty DATA frames without END_STREAM.
+    empty: int
+    // When the first HEADERS arrived (`task.now()`), for `read_timeout`; `timed_out`: the request
+    // took too long and was answered 408.
+    born: long
+    timed_out: bool
+end
+
+// The HTTP/2 connections of one running server, so `Running.stop()` can say goodbye on each.
+#[shared]
+type H2Registry = record
+    conns: Map<long, H2Conn>
+    next: long
+end
+
+// One HTTP/2 connection.
+#[shared]
+type H2Conn = record
+    cx: Context
+    secure: bool
+    // The connection: `fill(ms)` returns the next bytes ("" at the end; an `errors.Timeout` error
+    // when nothing arrived within `ms`, 0 meaning no limit), `send` writes, `close` closes.
+    fill: func(long) -> text or error
+    send: func(text) -> error
+    close: func()
+    q: Channel<H2Out>
+    // Bytes in the queue not yet written.
+    queued: long
+    // The writer has stopped: nothing more can be sent.
+    dead: bool
+    // GOAWAY queued, the connection is on its way out.
+    closing: bool
+    writer_done: bool
+    dec: HpackDecoder
+    enc: HpackEncoder
+    enc_size: long
+    // The peer's settings (what we may send).
+    peer: H2Settings
+    // What we may still send on the connection / what the peer may still send to us.
+    send_window: long
+    recv_window: long
+    credit: long
+    streams: Map<long, H2Stream>
+    // The highest stream id the peer has used.
+    last_stream: long
+    // A GOAWAY was received from the peer; we stop taking new streams (set by shutdown code too).
+    goaway_in: bool
+    draining: bool
+    // Received bytes not yet parsed: `buf[pos..]`.
+    buf: text
+    pos: int
+    // A header block in progress (HEADERS without END_HEADERS and its CONTINUATIONs).
+    in_block: bool
+    block_new: bool
+    block_end: bool
+    block_stream: long
+    // The HEADERS of the block had a priority field that makes the stream depend on itself.
+    block_bad: bool
+    block_parts: []text
+    block_len: int
+    block_conts: int
+    // Replies queued and not yet written (see H2_MAX_ACKS).
+    acks: int
+    // RST_STREAM frames received since `rst_since`.
+    rst_count: int
+    rst_since: long
+    // The last time bytes arrived or a stream ended (`idle_timeout` counts from here).
+    last_active: long
+    // Since when bytes of a frame have been waiting for the rest of it, and since when a header
+    // block has been incomplete (0: not waiting): `read_timeout` limits both.
+    stall_since: long
+    block_since: long
+    // Its key in the server's registry.
+    reg_id: long
+    // When a draining connection is closed whatever still runs (0: not draining).
+    drain_at: long
+end
+
+func h2_out(kind: int, data: text) -> H2Out
+    return H2Out { kind: kind, data: data, stream: 0, fields: [], end_stream: false, size: 0, ack: false }
+end
+
+func h2_enqueue(c: H2Conn, it: H2Out)
+    if c.dead
+        return
+    end
+    if it.ack
+        if c.acks >= H2_MAX_ACKS
+            h2_fail(c, 11, "more than {H2_MAX_ACKS} replies waiting to be read")
+            return
+        end
+        c.acks += 1
+    end
+    c.queued += long(it.data.len)
+    c.q.send(it)
+end
+
+func h2_raw(c: H2Conn, frame: text)
+    h2_enqueue(c, h2_out(0, frame))
+end
+
+// A reply to a peer frame (counted while it waits in the queue).
+func h2_reply(c: H2Conn, frame: text)
+    var it = h2_out(0, frame)
+    it.ack = true
+    h2_enqueue(c, it)
+end
+
+// ---------------------------------------------------------------------------
+// The writer task
+// ---------------------------------------------------------------------------
+
+func h2_writer(c: H2Conn)
+    while true
+        let it = c.q.receive()
+        var bytes = ""
+        if it.kind == 0
+            bytes = it.data
+        else if it.kind == 1
+            let block = hpack_encode(ref c.enc, it.fields)
+            bytes = h2_build_header_block(it.stream, block, it.end_stream, int(c.peer.max_frame_size))
+        else if it.kind == 2
+            hpack_encoder_resize(ref c.enc, it.size)
+        else
+            break
+        end
+        if bytes.len > 0
+            var failed = false
+            match c.send(bytes)
+                ok -> failed = false
+                err(e) -> failed = true
+            end
+            c.queued -= long(it.data.len)
+            if it.ack
+                c.acks -= 1
+            end
+            if failed
+                break
+            end
+        end
+    end
+    c.dead = true
+    h2_wake_all(c)
+    c.close()
+    c.writer_done = true
+end
+
+// ---------------------------------------------------------------------------
+// Waking tasks, credit, resets
+// ---------------------------------------------------------------------------
+
+func h2_wake(st: H2Stream)
+    if st.send_wait
+        st.send_wait = false
+        st.wake.send(0)
+    end
+    if st.read_wait
+        st.read_wait = false
+        st.rwake.send(0)
+    end
+end
+
+func h2_wake_all(c: H2Conn)
+    for id, st in c.streams
+        h2_wake(st)
+    end
+end
+
+// Returns credit for received bytes on the connection window; the WINDOW_UPDATE goes out once half
+// of the window is owed.
+func h2_credit_conn(c: H2Conn, n: long)
+    if n <= 0 or c.closing
+        return
+    end
+    c.credit += n
+    if c.credit * 2 >= H2_CONN_WINDOW
+        h2_raw(c, h2_build_window_update(0, c.credit))
+        c.recv_window += c.credit
+        c.credit = 0
+    end
+end
+
+func h2_credit_stream(c: H2Conn, st: H2Stream, n: long)
+    if n <= 0 or st.remote_done or st.reset or c.closing
+        return
+    end
+    st.credit += n
+    if st.credit * 2 >= H2_STREAM_WINDOW
+        h2_raw(c, h2_build_window_update(st.id, st.credit))
+        st.recv_window += st.credit
+        st.credit = 0
+    end
+end
+
+func h2_credit_both(c: H2Conn, st: H2Stream, n: long)
+    h2_credit_conn(c, n)
+    h2_credit_stream(c, st, n)
+end
+
+// A RST_STREAM for a stream we keep no entry for.
+func h2_rst_only(c: H2Conn, id: long, code: long)
+    h2_raw(c, h2_build_rst_stream(id, code))
+end
+
+// The same for a reset the reader decides on (no handler is involved): counted against H2_MAX_ACKS.
+func h2_rst_reply(c: H2Conn, id: long, code: long)
+    h2_reply(c, h2_build_rst_stream(id, code))
+end
+
+// Takes the stream out of the table, giving the connection credit for body bytes nobody read.
+func h2_remove(c: H2Conn, st: H2Stream)
+    if st.pending > 0
+        h2_credit_conn(c, st.pending)
+        st.pending = 0
+    end
+    st.pieces = []
+    st.first = 0
+    c.streams.remove(st.id)
+end
+
+// Resets a stream from our side.
+func h2_reset(c: H2Conn, st: H2Stream, code: long)
+    if st.reset
+        return
+    end
+    st.reset = true
+    if st.started
+        h2_rst_only(c, st.id, code)
+    else
+        h2_rst_reply(c, st.id, code)
+    end
+    h2_wake(st)
+    if not st.started
+        h2_remove(c, st)
+    end
+end
+
+// A stream error from the codec: reset the stream, known or not.
+func h2_stream_error(c: H2Conn, id: long, code: long)
+    if c.streams.has(id)
+        h2_reset(c, c.streams[id], code)
+    else
+        h2_rst_reply(c, id, code)
+    end
+end
+
+func h2_cut(msg: text) -> text
+    if msg.len > 200
+        return msg.__raw_slice(0, 200)
+    end
+    return msg
+end
+
+// A connection error: GOAWAY with `code` and the last stream id, then close. Frames already queued
+// are still written first.
+func h2_fail(c: H2Conn, code: long, msg: text)
+    if c.closing
+        return
+    end
+    c.closing = true
+    h2_raw(c, h2_build_goaway(c.last_stream, code, h2_cut(msg)))
+    h2_enqueue(c, h2_out(3, ""))
+end
+
+func h2_fail_error(c: H2Conn, e: error)
+    h2_fail(c, h2_err_code(e), e.message)
+end
+
+// Closes the connection once what is queued has been written (no GOAWAY: the caller sent one or
+// the peer did).
+func h2_close_now(c: H2Conn)
+    if c.closing
+        return
+    end
+    c.closing = true
+    h2_enqueue(c, h2_out(3, ""))
+end
+
+// Called for every RST_STREAM received: more than H2_MAX_RST within H2_RST_WINDOW is a flood (rapid
+// reset, CVE-2023-44487); false ends the connection.
+func h2_note_reset(c: H2Conn) -> bool
+    let t = task.now()
+    if c.rst_count == 0 or t - c.rst_since >= H2_RST_WINDOW
+        c.rst_since = t
+        c.rst_count = 0
+    end
+    c.rst_count += 1
+    if c.rst_count > H2_MAX_RST
+        h2_fail(c, 11, "more than {H2_MAX_RST} RST_STREAM frames in {H2_RST_WINDOW} ms")
+        return false
+    end
+    return true
+end
+
+// The connection has had no open stream and no traffic for `idle_timeout`.
+func h2_idle_due(c: H2Conn) -> bool
+    let ms = c.cx.srv.idle_timeout
+    return ms > 0 and c.streams.len == 0 and not c.in_block and not c.draining and task.now() - c.last_active >= ms
+end
+
+// How long the reader may wait for the next bytes (0: no limit). The wait is bounded by
+// `idle_timeout`, after which the reader looks again (`h2_idle_due`); the watcher task enforces the
+// timeouts as well, for transports whose reads do not time out.
+func h2_read_wait(c: H2Conn) -> long
+    return c.cx.srv.idle_timeout
+end
+
+// ---------------------------------------------------------------------------
+// The watcher, graceful stop
+// ---------------------------------------------------------------------------
+
+// The request of a stream that has taken longer than `read_timeout` to arrive: answered 408 and
+// then reset with CANCEL (a streamed route's handler is running already; it has per-read timeouts).
+func h2_expire(c: H2Conn, st: H2Stream)
+    st.timed_out = true
+    h2_reject(c, st, 408, "request timeout")
+end
+
+// One task per connection that enforces the time limits no read of the reader can: `read_timeout`
+// from a stream's first HEADERS to its END_STREAM, from the start of an incomplete frame or header
+// block, and `idle_timeout` for a connection with no streams (also when the last stream ended while
+// the reader was already waiting).
+func h2_watch(c: H2Conn)
+    let srv = c.cx.srv
+    var step: long = 500
+    if srv.read_timeout > 0 and srv.read_timeout / 4 < step
+        step = srv.read_timeout / 4
+    end
+    if srv.idle_timeout > 0 and srv.idle_timeout / 4 < step
+        step = srv.idle_timeout / 4
+    end
+    if step < 10
+        step = 10
+    end
+    while not c.closing and not c.dead
+        let t = task.now()
+        var next = t + step
+        if srv.read_timeout > 0
+            for id, st in c.streams
+                if not st.started and not st.remote_done and not st.reset
+                    let due = st.born + srv.read_timeout
+                    if t >= due
+                        h2_expire(c, st)
+                    else if due < next
+                        next = due
+                    end
+                end
+            end
+            var started: long = c.stall_since
+            if c.block_since > 0 and (started == 0 or c.block_since < started)
+                started = c.block_since
+            end
+            if started > 0
+                if t - started >= srv.read_timeout
+                    h2_fail(c, 11, "a frame or header block took longer than {srv.read_timeout} ms")
+                    return
+                end
+                if started + srv.read_timeout < next
+                    next = started + srv.read_timeout
+                end
+            end
+        end
+        if h2_idle_due(c)
+            h2_fail(c, 0, "idle")
+            return
+        end
+        if srv.idle_timeout > 0 and c.streams.len == 0 and not c.draining
+            let due = c.last_active + srv.idle_timeout
+            if due < next
+                next = due
+            end
+        end
+        // never sleep longer than a quarter of the smallest limit: a stream that arrives while the
+        // watcher sleeps is then noticed late by at most that much
+        var wait = next - t
+        if wait > step
+            wait = step
+        end
+        if wait < 5
+            wait = 5
+        end
+        await sleep(wait)
+    end
+end
+
+// Stop taking new streams: GOAWAY when `send` (our own decision; a peer's GOAWAY needs no answer),
+// then close once the running streams have ended or `stop_grace` has passed.
+func h2_begin_drain(c: H2Conn, send: bool)
+    if c.draining or c.closing
+        return
+    end
+    c.draining = true
+    if send
+        h2_raw(c, h2_build_goaway(c.last_stream, 0, ""))
+    end
+    let grace = c.cx.srv.stop_grace
+    if c.streams.len == 0 or grace <= 0
+        h2_close_now(c)
+        return
+    end
+    c.drain_at = task.now() + grace
+    task.add_timer(c.drain_at, func()
+        h2_close_now(c)
+    end)
+end
+
+// `Running.stop()`: every HTTP/2 connection says goodbye.
+func h2_stop_all(reg: H2Registry)
+    for id, c in reg.conns
+        h2_begin_drain(c, true)
+    end
+end
+
+// ---------------------------------------------------------------------------
+// Sending: headers and data under flow control
+// ---------------------------------------------------------------------------
+
+func h2_conn_specific(name: text) -> bool
+    return name == "connection" or name == "proxy-connection" or name == "keep-alive" or name == "transfer-encoding" or name == "upgrade"
+end
+
+// The header list of a response: `:status` first, names in lower case, no connection-specific
+// fields, each cookie its own `set-cookie`, and `content-length` when `length` is not negative.
+func h2_response_fields(res: Response, length: long) -> []HpackField
+    var fields: []HpackField = [hpack_field(":status", "{res.status}")]
+    for k, v in res.headers
+        let lk = ascii_lower(k)
+        if lk.len == 0 or int(lk.byte(0)) == 58 or not is_token(lk) or h2_conn_specific(lk) or lk == "content-length"
+            continue
+        end
+        fields.add(hpack_field(lk, v))
+    end
+    for line in res.cookies
+        fields.add(hpack_field("set-cookie", line))
+    end
+    if length >= 0
+        fields.add(hpack_field("content-length", "{length}"))
+    end
+    return fields
+end
+
+func h2_send_headers(c: H2Conn, st: H2Stream, fields: []HpackField, fin: bool)
+    if st.reset or c.dead
+        return
+    end
+    var it = h2_out(1, "")
+    it.stream = st.id
+    it.fields = fields
+    it.end_stream = fin
+    h2_enqueue(c, it)
+    if fin
+        st.local_done = true
+    end
+end
+
+// Waits until the connection and the stream both have send window. A peer that leaves a window at
+// zero for `write_timeout` gets the stream reset with CANCEL.
+func h2_wait_window(c: H2Conn, st: H2Stream) -> error
+    let ms = c.cx.srv.write_timeout
+    let deadline = task.now() + ms
+    st.episode += 1
+    let mine = st.episode
+    var armed = false
+    while true
+        if c.dead
+            return error(errors.Closed, "the connection is closed")
+        end
+        if st.reset
+            return error(errors.Closed, "the stream was reset")
+        end
+        if c.send_window > 0 and st.send_window > 0
+            return
+        end
+        if ms > 0 and task.now() >= deadline
+            h2_reset(c, st, 8)
+            return error(errors.Timeout, "the peer did not open its window for {ms} ms")
+        end
+        if ms > 0 and not armed
+            armed = true
+            task.add_timer(deadline, func()
+                if st.episode == mine and st.send_wait
+                    st.send_wait = false
+                    st.wake.send(0)
+                end
+            end)
+        end
+        st.send_wait = true
+        st.wake.receive()
+    end
+    return
+end
+
+// Lets the writer catch up when a producer is far ahead of the socket.
+func h2_backpressure(c: H2Conn, st: H2Stream) -> error
+    while c.queued > H2_QUEUE_HIGH and not c.dead and not st.reset
+        await sleep(1)
+    end
+    if c.dead
+        return error(errors.Closed, "the connection is closed")
+    end
+    if st.reset
+        return error(errors.Closed, "the stream was reset")
+    end
+    return
+end
+
+// Sends `data` as DATA frames within both windows and the peer's frame size, then END_STREAM when
+// `end` is set. An error means the stream or the connection is gone.
+func h2_send_data(c: H2Conn, st: H2Stream, data: text, fin: bool) -> error
+    if data.len == 0
+        if c.dead or st.reset
+            return error(errors.Closed, "the stream is closed")
+        end
+        if fin
+            h2_raw(c, h2_build_data(st.id, "", true))
+            st.local_done = true
+        end
+        return
+    end
+    var at = 0
+    while at < data.len
+        try h2_wait_window(c, st)
+        var room = c.send_window
+        if st.send_window < room
+            room = st.send_window
+        end
+        if c.peer.max_frame_size < room
+            room = c.peer.max_frame_size
+        end
+        var n = data.len - at
+        if long(n) > room
+            n = int(room)
+        end
+        let last = at + n >= data.len
+        c.send_window -= long(n)
+        st.send_window -= long(n)
+        h2_raw(c, h2_build_data(st.id, data.__raw_slice(at, at + n), fin and last))
+        at += n
+        if fin and last
+            st.local_done = true
+        end
+        try h2_backpressure(c, st)
+    end
+    return
+end
+
+// ---------------------------------------------------------------------------
+// Responses
+// ---------------------------------------------------------------------------
+
+// Sends data whose failure needs no handling: the stream or connection is gone and the caller is done.
+func h2_try_data(c: H2Conn, st: H2Stream, data: text, fin: bool)
+    match h2_send_data(c, st, data, fin)
+        ok -> st.local_done = st.local_done
+        err(e) -> st.local_done = st.local_done
+    end
+end
+
+func h2_respond(c: H2Conn, st: H2Stream, req: Request, res0: Response)
+    let srv = c.cx.srv
+    var res = res0
+    let bad = unsafe_header(res)
+    if bad.len > 0
+        srv.log("web: refusing a response header with a line break: {bad}")
+        res = text(500, "internal error")
+    end
+    if res.status < 200
+        res = text(500, "internal error")
+    end
+    if res.streaming
+        if declared_length(res) == -2
+            srv.log("web: refusing a streamed response with a bad header")
+            res = text(500, "internal error")
+        else
+            h2_respond_stream(c, st, req, res)
+            return
+        end
+    end
+    let bodyless = res.status == 204 or res.status == 304
+    var length: long = -1
+    if not bodyless
+        length = long(res.body.len)
+    end
+    let no_data = req.method == Head or bodyless or res.body.len == 0
+    h2_send_headers(c, st, h2_response_fields(res, length), no_data)
+    if not no_data
+        h2_try_data(c, st, res.body, true)
+    end
+end
+
+func h2_writer_fn(c: H2Conn, st: H2Stream) -> func(text) -> error
+    return func(data)
+        if c.cx.stats.stopped
+            return error(errors.Unavailable, "the server is stopping")
+        end
+        return h2_send_data(c, st, data, false)
+    end
+end
+
+// A streamed response: the head, then DATA frames as the producer writes, END_STREAM at the end;
+// a producer error (or a body that does not match its Content-Length) resets the stream with
+// INTERNAL_ERROR.
+func h2_respond_stream(c: H2Conn, st: H2Stream, req: Request, res: Response)
+    let srv = c.cx.srv
+    let declared = declared_length(res)
+    let bodyless = res.status == 204 or res.status == 304
+    var mode = 0
+    if declared >= 0 and not bodyless
+        mode = 2
+    end
+    let no_data = req.method == Head or bodyless
+    h2_send_headers(c, st, h2_response_fields(res, declared), no_data)
+    if no_data
+        return
+    end
+    let send = h2_writer_fn(c, st)
+    let w = Writer {
+        out: send,
+        mode: mode,
+        declared: declared,
+        sent: 0,
+        busy: false,
+        dead: false,
+        done: false,
+        last: task.now(),
+        heartbeat: srv.sse_heartbeat,
+        src: [],
+        force: send,
+        halt: [c.cx.stats]
+    }
+    var failed = false
+    var why = ""
+    match res.producer(w)
+        ok -> failed = false
+        err(e) ->
+            failed = true
+            why = e.message
+    end
+    while w.busy
+        await sleep(1)
+    end
+    w.done = true
+    if failed
+        srv.log("web: {req.method.name()} {req.path}: the stream ended with an error: {why}")
+        h2_reset(c, st, 2)
+        return
+    end
+    if w.dead or st.reset or c.dead
+        return
+    end
+    if mode == 2 and w.sent != declared
+        srv.log("web: {req.method.name()} {req.path}: the response declared {declared} bytes and wrote {w.sent}")
+        h2_reset(c, st, 2)
+        return
+    end
+    h2_try_data(c, st, "", true)
+end
+
+// The handler task of a stream.
+func h2_run(c: H2Conn, st: H2Stream)
+    let srv = c.cx.srv
+    var req = st.req
+    if st.streaming
+        req.reader = h2_body_reader(c, st)
+    else
+        req.body = text.join(st.pieces, "")
+        st.pieces = []
+        st.first = 0
+        req.reader = text_reader(req.body)
+    end
+    if not st.reset and not c.dead
+        var res = not_found()
+        match c.cx.entry(req)
+            ok(r) -> res = r
+            err(e) ->
+                if status_of(e) >= 500
+                    srv.log("web: {req.method.name()} {req.path}: {e.message}")
+                end
+                res = srv.mapper(e)
+        end
+        h2_respond(c, st, req, res)
+    end
+    h2_finish(c, st)
+end
+
+// A request answered with an error status without running the handler (headers too large, bad
+// host, body too large): the body that may still come is dropped.
+func h2_reject(c: H2Conn, st: H2Stream, status: int, msg: text)
+    st.started = true
+    st.discard = true
+    st.pieces = []
+    st.first = 0
+    spawn h2_run_reject(c, st, status, msg)
+end
+
+func h2_run_reject(c: H2Conn, st: H2Stream, status: int, msg: text)
+    if not st.reset and not c.dead
+        h2_respond(c, st, st.req, text(status, msg))
+    end
+    h2_finish(c, st)
+end
+
+// The end of a stream's handler: a request that is still being sent when the response is complete
+// is cut with RST_STREAM(NO_ERROR) (RFC 9113 section 8.1); the slot is freed.
+func h2_finish(c: H2Conn, st: H2Stream)
+    if not st.reset and not st.remote_done and not c.dead
+        var code: long = 0
+        if st.timed_out
+            code = 8
+        end
+        h2_rst_only(c, st.id, code)
+    end
+    st.reset = true
+    h2_wake(st)
+    h2_remove(c, st)
+    c.last_active = task.now()
+    if (c.draining or c.goaway_in) and c.streams.len == 0
+        h2_close_now(c)
+    end
+end
+
+// ---------------------------------------------------------------------------
+// Request bodies
+// ---------------------------------------------------------------------------
+
+func h2_body_reader(c: H2Conn, st: H2Stream) -> BodyReader
+    let b = text_reader("")
+    b.mode = 4
+    b.ended = false
+    b.limit = c.cx.srv.max_stream_body
+    b.timeout = c.cx.srv.read_timeout
+    b.stall = RequestTimeout
+    b.h2 = [st]
+    b.h2c = [c]
+    return b
+end
+
+// The next piece (at most `max` bytes) of the body of a streamed route; credit goes back to the
+// peer as the bytes are handed out.
+func h2_take(b: BodyReader, c: H2Conn, st: H2Stream, max: int) -> text or error
+    let piece = st.pieces[st.first]
+    var n = piece.len
+    if n > max
+        n = max
+    end
+    if b.limit > 0 and b.total + long(n) > b.limit
+        return error(TooLarge, "the body is larger than {b.limit} bytes")
+    end
+    var out = piece
+    if n < piece.len
+        out = piece.__raw_slice(0, n)
+        st.pieces[st.first] = piece.__raw_slice(n, piece.len)
+    else
+        st.pieces[st.first] = ""
+        st.first += 1
+        if st.first >= st.pieces.len
+            st.pieces = []
+            st.first = 0
+        end
+    end
+    st.pending -= long(n)
+    b.total += long(n)
+    h2_credit_both(c, st, long(n))
+    return out
+end
+
+func h2_body_read(b: BodyReader, max: int) -> text or error
+    let st = b.h2[0]
+    let c = b.h2c[0]
+    if b.ended or max <= 0
+        return ""
+    end
+    let deadline = task.now() + b.timeout
+    st.repisode += 1
+    let mine = st.repisode
+    var armed = false
+    while true
+        if st.reset
+            return error(errors.Closed, "the request stream was reset")
+        end
+        if c.dead
+            return error(errors.Closed, "the connection is closed")
+        end
+        if st.pending > 0
+            return h2_take(b, c, st, max)
+        end
+        if st.remote_done
+            b.ended = true
+            return ""
+        end
+        if b.timeout > 0 and task.now() >= deadline
+            return error(b.stall, "no data arrived for {b.timeout} ms")
+        end
+        if b.timeout > 0 and not armed
+            armed = true
+            task.add_timer(deadline, func()
+                if st.repisode == mine and st.read_wait
+                    st.read_wait = false
+                    st.rwake.send(0)
+                end
+            end)
+        end
+        st.read_wait = true
+        st.rwake.receive()
+    end
+    return ""
+end
+
+// ---------------------------------------------------------------------------
+// Requests: headers to a Request
+// ---------------------------------------------------------------------------
+
+type H2Built = record
+    // false: the request is malformed (the stream is reset with PROTOCOL_ERROR).
+    ok: bool
+    // not 0: answer with this status and `msg` instead of running the handler.
+    status: int
+    msg: text
+    req: Request
+    expected: long
+end
+
+func h2_bad() -> H2Built
+    return H2Built { ok: false, status: 0, msg: "", req: empty_request(), expected: -1 }
+end
+
+func h2_has_upper(s: text) -> bool
+    for i in 0..s.len
+        let b = int(s.byte(i))
+        if b >= 65 and b <= 90
+            return true
+        end
+    end
+    return false
+end
+
+// A NUL, CR or LF in a field value makes the message malformed (RFC 9113 section 8.2.1).
+func h2_has_ctl(s: text) -> bool
+    for i in 0..s.len
+        let b = int(s.byte(i))
+        if b == 0 or b == 10 or b == 13
+            return true
+        end
+    end
+    return false
+end
+
+func h2_build_request(c: H2Conn, fields: []HpackField) -> H2Built
+    let srv = c.cx.srv
+    var method = ""
+    var path = ""
+    var authority = ""
+    var has_method = false
+    var has_path = false
+    var has_scheme = false
+    var has_authority = false
+    var regular = false
+    var headers: Map<text, text> = {}
+    var expected: long = -1
+    for f in fields
+        let name = f.name
+        let value = f.value
+        if name.len == 0 or h2_has_upper(name) or h2_has_ctl(value)
+            return h2_bad()
+        end
+        if int(name.byte(0)) == 58
+            if regular
+                return h2_bad()
+            end
+            if name == ":method" and not has_method
+                has_method = true
+                method = value
+            else if name == ":path" and not has_path
+                has_path = true
+                path = value
+            else if name == ":scheme" and not has_scheme
+                has_scheme = true
+            else if name == ":authority" and not has_authority
+                has_authority = true
+                authority = value
+            else
+                return h2_bad()
+            end
+            continue
+        end
+        regular = true
+        if not is_token(name) or h2_conn_specific(name)
+            return h2_bad()
+        end
+        if name == "te" and text.lower(text.trim(value)) != "trailers"
+            return h2_bad()
+        end
+        if name == "content-length"
+            match text.parse_long(text.trim(value))
+                ok(n) ->
+                    if n < 0 or (expected >= 0 and expected != n)
+                        return h2_bad()
+                    end
+                    expected = n
+                err(e) -> return h2_bad()
+            end
+        end
+        if headers.has(name)
+            var sep = ", "
+            if name == "cookie"
+                sep = "; "
+            end
+            headers[name] = headers[name] + sep + value
+        else
+            headers[name] = value
+        end
+    end
+    if not has_method or not has_path or not has_scheme or path.len == 0
+        return h2_bad()
+    end
+    var out = H2Built { ok: true, status: 0, msg: "", req: empty_request(), expected: expected }
+    var req = empty_request()
+    req.version = "HTTP/2"
+    req.secure = c.secure
+    req.max_parts = srv.max_parts
+    req.max_field = srv.max_field
+    if has_authority
+        if headers.has("host")
+            if headers["host"] != authority
+                out.status = 400
+                out.msg = "the host header and :authority disagree"
+            end
+        else
+            headers["host"] = authority
+        end
+    end
+    req.headers = headers
+    req.cookies = parse_cookie_header(headers.get("cookie", ""))
+    if out.status == 0 and not is_method(method)
+        out.status = 501
+        out.msg = "method not implemented"
+    end
+    if out.status == 0 and int(path.byte(0)) != 47
+        out.status = 400
+        out.msg = "the request target must start with a slash"
+    end
+    if out.status == 0
+        req.method = method_of(method)
+        var raw_path = path
+        var query = ""
+        let qi = text.index_of(path, "?")
+        if qi >= 0
+            raw_path = path.slice(0, qi)
+            query = path.slice(qi + 1, path.len)
+        end
+        req.raw_path = raw_path
+        match unescape(raw_path, false)
+            ok(p) -> req.path = p
+            err(e) ->
+                out.status = 400
+                out.msg = e.message
+        end
+        match parse_query(query)
+            ok(q) -> req.query = q
+            err(e) ->
+                out.status = 400
+                out.msg = e.message
+        end
+    end
+    out.req = req
+    return out
+end
+
+// ---------------------------------------------------------------------------
+// The reader: frames
+// ---------------------------------------------------------------------------
+
+func h2_make_stream(c: H2Conn, id: long, req: Request, streaming: bool, expected: long, fin: bool) -> H2Stream
+    let st = H2Stream {
+        id: id,
+        req: req,
+        streaming: streaming,
+        started: false,
+        remote_done: fin,
+        reset: false,
+        discard: false,
+        local_done: false,
+        send_window: c.peer.initial_window_size,
+        recv_window: H2_STREAM_WINDOW,
+        credit: 0,
+        expected: expected,
+        got: 0,
+        pieces: [],
+        first: 0,
+        pending: 0,
+        wake: channel(int),
+        rwake: channel(int),
+        send_wait: false,
+        read_wait: false,
+        episode: 0,
+        repisode: 0,
+        empty: 0,
+        born: task.now(),
+        timed_out: false
+    }
+    c.streams[id] = st
+    return st
+end
+
+// Starts the handler task of a stream.
+func h2_start(c: H2Conn, st: H2Stream)
+    st.started = true
+    spawn h2_run(c, st)
+end
+
+// A header block for a new stream is complete and decoded.
+func h2_new_stream(c: H2Conn, id: long, blk: HpackBlock, fin: bool) -> bool
+    let srv = c.cx.srv
+    if c.draining or c.goaway_in or c.streams.len >= srv.max_streams
+        h2_rst_reply(c, id, 7)
+        return true
+    end
+    if blk.too_large
+        let st = h2_make_stream(c, id, empty_request(), false, -1, fin)
+        h2_reject(c, st, 431, "request headers too large")
+        return true
+    end
+    let b = h2_build_request(c, blk.fields)
+    if not b.ok
+        h2_rst_reply(c, id, 1)
+        return true
+    end
+    if b.status != 0
+        let st = h2_make_stream(c, id, b.req, false, -1, fin)
+        h2_reject(c, st, b.status, b.msg)
+        return true
+    end
+    var streaming = false
+    if not fin
+        streaming = route_kind(srv.routes, b.req).streaming
+    end
+    if not streaming and b.expected > long(srv.max_body)
+        let st = h2_make_stream(c, id, b.req, false, -1, fin)
+        h2_reject(c, st, 413, "request body too large")
+        return true
+    end
+    let st = h2_make_stream(c, id, b.req, streaming, b.expected, fin)
+    if fin
+        if b.expected > 0
+            h2_reset(c, st, 1)
+        else
+            h2_start(c, st)
+        end
+    else if streaming
+        h2_start(c, st)
+    end
+    return true
+end
+
+// The peer finished sending (END_STREAM on DATA, or trailers).
+func h2_remote_end(c: H2Conn, st: H2Stream)
+    st.remote_done = true
+    if st.expected >= 0 and st.got != st.expected
+        h2_reset(c, st, 1)
+        return
+    end
+    if not st.started
+        h2_start(c, st)
+    end
+    h2_wake(st)
+end
+
+// A whole header block has arrived.
+func h2_block_done(c: H2Conn) -> bool
+    let block = text.join(c.block_parts, "")
+    c.block_parts = []
+    c.in_block = false
+    c.block_since = 0
+    var blk = HpackBlock { fields: [], list_size: 0, too_large: false }
+    match hpack_decode(ref c.dec, block)
+        ok(b) -> blk = b
+        err(e) ->
+            h2_fail_error(c, e)
+            return false
+    end
+    let id = c.block_stream
+    if c.block_bad
+        // a stream error (RFC 9113 section 5.3.1), answered once the block is decoded so the table stays in step
+        c.block_bad = false
+        if c.streams.has(id)
+            h2_reset(c, c.streams[id], 1)
+        else
+            h2_rst_reply(c, id, 1)
+        end
+        return true
+    end
+    if c.block_new
+        return h2_new_stream(c, id, blk, c.block_end)
+    end
+    // trailers (ignored) or a block for a stream that has gone away meanwhile
+    if not c.streams.has(id)
+        return true
+    end
+    let st = c.streams[id]
+    if st.remote_done
+        h2_reset(c, st, 5)
+    else if not c.block_end
+        h2_reset(c, st, 1)
+    else
+        h2_remote_end(c, st)
+    end
+    return true
+end
+
+func h2_block_limit(srv: Server) -> int
+    var limit = srv.max_head * 2
+    if limit < 16384
+        limit = 16384
+    end
+    return limit
+end
+
+func h2_on_headers(c: H2Conn, f: H2Frame) -> bool
+    let id = f.stream
+    if id % 2 == 0
+        h2_fail(c, 1, "HEADERS on stream {id}, which a client cannot open")
+        return false
+    end
+    var fresh = false
+    if id > c.last_stream
+        fresh = true
+        c.last_stream = id
+    else if not c.streams.has(id)
+        if id < c.last_stream
+            h2_fail(c, 1, "stream {id} is below the highest stream id {c.last_stream}")
+        else
+            h2_fail(c, 5, "HEADERS on closed stream {id}")
+        end
+        return false
+    end
+    if f.data.len > h2_block_limit(c.cx.srv)
+        h2_fail(c, 11, "header block too large")
+        return false
+    end
+    c.in_block = true
+    c.block_since = task.now()
+    c.block_new = fresh
+    c.block_end = f.end_stream
+    c.block_stream = id
+    c.block_bad = f.bad_priority
+    c.block_parts = [f.data]
+    c.block_len = f.data.len
+    c.block_conts = 0
+    if f.end_headers
+        return h2_block_done(c)
+    end
+    return true
+end
+
+func h2_on_continuation(c: H2Conn, f: H2Frame) -> bool
+    c.block_conts += 1
+    if c.block_conts > H2_MAX_CONTINUATIONS
+        h2_fail(c, 11, "more than {H2_MAX_CONTINUATIONS} CONTINUATION frames in a header block")
+        return false
+    end
+    c.block_len += f.data.len
+    if c.block_len > h2_block_limit(c.cx.srv)
+        h2_fail(c, 11, "header block above {h2_block_limit(c.cx.srv)} bytes")
+        return false
+    end
+    c.block_parts.add(f.data)
+    if f.end_headers
+        return h2_block_done(c)
+    end
+    return true
+end
+
+func h2_on_data(c: H2Conn, f: H2Frame) -> bool
+    let id = f.stream
+    c.recv_window -= f.length
+    if c.recv_window < 0
+        h2_fail(c, 3, "DATA beyond the connection window")
+        return false
+    end
+    if id % 2 == 0 or id > c.last_stream
+        h2_fail(c, 1, "DATA on idle stream {id}")
+        return false
+    end
+    if not c.streams.has(id)
+        // a stream that is closed: the data is dropped and its credit returned
+        h2_credit_conn(c, f.length)
+        h2_rst_reply(c, id, 5)
+        return true
+    end
+    let st = c.streams[id]
+    st.recv_window -= f.length
+    if f.data.len > 0 or f.end_stream
+        st.empty = 0
+    else
+        st.empty += 1
+        if st.empty > H2_MAX_EMPTY_DATA
+            h2_fail(c, 11, "more than {H2_MAX_EMPTY_DATA} empty DATA frames in a row on stream {id}")
+            return false
+        end
+    end
+    if st.reset or st.discard
+        h2_credit_conn(c, f.length)
+        if f.end_stream and not st.reset
+            st.remote_done = true
+        end
+        return true
+    end
+    if st.remote_done
+        h2_credit_conn(c, f.length)
+        h2_reset(c, st, 5)
+        return true
+    end
+    if st.recv_window < 0
+        h2_credit_conn(c, f.length)
+        h2_reset(c, st, 3)
+        return true
+    end
+    let n = f.data.len
+    if f.pad > 0
+        h2_credit_both(c, st, long(f.pad))
+    end
+    st.got += long(n)
+    if st.expected >= 0 and st.got > st.expected
+        h2_credit_conn(c, long(n))
+        h2_reset(c, st, 1)
+        return true
+    end
+    if not st.streaming and st.got > long(c.cx.srv.max_body)
+        h2_credit_conn(c, long(n))
+        h2_reject(c, st, 413, "request body too large")
+        return true
+    end
+    if n > 0
+        st.pieces.add(f.data)
+        if st.streaming
+            st.pending += long(n)
+        else
+            h2_credit_both(c, st, long(n))
+        end
+        h2_wake(st)
+    end
+    if f.end_stream
+        h2_remote_end(c, st)
+    end
+    return true
+end
+
+func h2_on_window_update(c: H2Conn, f: H2Frame) -> bool
+    if f.stream == 0
+        if c.send_window + f.increment > H2_MAX_WINDOW
+            h2_fail(c, 3, "connection window above 2^31-1")
+            return false
+        end
+        c.send_window += f.increment
+        h2_wake_all(c)
+        return true
+    end
+    if f.stream % 2 == 0 or f.stream > c.last_stream
+        h2_fail(c, 1, "WINDOW_UPDATE on idle stream {f.stream}")
+        return false
+    end
+    if not c.streams.has(f.stream)
+        return true
+    end
+    let st = c.streams[f.stream]
+    if st.send_window + f.increment > H2_MAX_WINDOW
+        h2_reset(c, st, 3)
+        return true
+    end
+    st.send_window += f.increment
+    h2_wake(st)
+    return true
+end
+
+func h2_on_rst(c: H2Conn, f: H2Frame) -> bool
+    if f.stream % 2 == 0 or f.stream > c.last_stream
+        h2_fail(c, 1, "RST_STREAM on idle stream {f.stream}")
+        return false
+    end
+    if not h2_note_reset(c)
+        return false
+    end
+    if c.streams.has(f.stream)
+        let st = c.streams[f.stream]
+        st.reset = true
+        h2_wake(st)
+        if not st.started
+            h2_remove(c, st)
+        end
+    end
+    return true
+end
+
+func h2_on_settings(c: H2Conn, f: H2Frame) -> bool
+    if f.ack
+        return true
+    end
+    for it in f.settings
+        if it.id == H2_SETTING_INITIAL_WINDOW_SIZE
+            let delta = it.value - c.peer.initial_window_size
+            if delta != 0
+                for id, st in c.streams
+                    st.send_window += delta
+                    if st.send_window > H2_MAX_WINDOW
+                        h2_fail(c, 3, "the new initial window overflows stream {id}")
+                        return false
+                    end
+                end
+                if delta > 0
+                    h2_wake_all(c)
+                end
+            end
+        else if it.id == H2_SETTING_HEADER_TABLE_SIZE
+            var want = it.value
+            if want > H2_TABLE_SIZE
+                want = H2_TABLE_SIZE
+            end
+            if want != c.enc_size
+                c.enc_size = want
+                var item = h2_out(2, "")
+                item.size = want
+                h2_enqueue(c, item)
+            end
+        end
+        let one: []H2Setting = [it]
+        h2_settings_apply(ref c.peer, one)
+    end
+    h2_reply(c, h2_build_settings_ack())
+    return true
+end
+
+// One frame. False ends the connection (a GOAWAY is queued by whoever said so).
+func h2_dispatch(c: H2Conn, f: H2Frame) -> bool
+    if c.in_block
+        if f.kind != H2_CONTINUATION or f.stream != c.block_stream
+            h2_fail(c, 1, "a header block is not finished by CONTINUATION frames")
+            return false
+        end
+        return h2_on_continuation(c, f)
+    end
+    let k = f.kind
+    if k == H2_DATA
+        return h2_on_data(c, f)
+    else if k == H2_HEADERS
+        return h2_on_headers(c, f)
+    else if k == H2_RST_STREAM
+        return h2_on_rst(c, f)
+    else if k == H2_SETTINGS
+        return h2_on_settings(c, f)
+    else if k == H2_PING
+        if not f.ack
+            h2_reply(c, h2_build_ping(f.data, true))
+        end
+    else if k == H2_GOAWAY
+        c.goaway_in = true
+        h2_begin_drain(c, false)
+    else if k == H2_WINDOW_UPDATE
+        return h2_on_window_update(c, f)
+    else if k == H2_PUSH_PROMISE
+        h2_fail(c, 1, "PUSH_PROMISE from a client")
+        return false
+    else if k == H2_CONTINUATION
+        h2_fail(c, 1, "CONTINUATION without HEADERS")
+        return false
+    end
+    // PRIORITY and unknown frame types are ignored
+    return true
+end
+
+// Reads until the client connection preface is complete and correct.
+func h2_read_preface(c: H2Conn) -> bool
+    let want = h2_preface()
+    while true
+        let have = c.buf.len - c.pos
+        var n = have
+        if n > want.len
+            n = want.len
+        end
+        if n > 0 and c.buf.__raw_slice(c.pos, c.pos + n) != want.__raw_slice(0, n)
+            h2_fail(c, 1, "the client connection preface is wrong")
+            return false
+        end
+        if have >= want.len
+            c.pos += want.len
+            return true
+        end
+        var more = ""
+        match c.fill(c.cx.srv.read_timeout)
+            ok(d) -> more = d
+            err(e) -> return false
+        end
+        if more.len == 0
+            return false
+        end
+        c.buf = c.buf.__raw_slice(c.pos, c.buf.len) + more
+        c.pos = 0
+    end
+    return false
+end
+
+func h2_reader(c: H2Conn)
+    if not h2_read_preface(c)
+        return
+    end
+    while not c.closing
+        var more = true
+        var progress = false
+        while more and not c.closing
+            more = false
+            match h2_parse_frame(c.buf, c.pos, H2_OUR_FRAME)
+                ok(p) ->
+                    if p.ready
+                        c.pos += p.used
+                        progress = true
+                        if not h2_dispatch(c, p.frame)
+                            return
+                        end
+                        more = true
+                    end
+                err(e) ->
+                    if h2_err_is_stream(e) and int(c.buf.byte(c.pos + 3)) != H2_HEADERS
+                        // the whole frame is there: drop it and reset its stream
+                        let length = int(h2_be(c.buf, c.pos, 3))
+                        let id = h2_be(c.buf, c.pos + 5, 4) bitand 2147483647
+                        c.pos += 9 + length
+                        progress = true
+                        h2_stream_error(c, id, h2_err_code(e))
+                        more = true
+                    else
+                        h2_fail_error(c, e)
+                        return
+                    end
+            end
+        end
+        if c.closing
+            return
+        end
+        // bytes of a frame whose rest has not arrived: the watcher gives them `read_timeout`
+        if c.buf.len - c.pos == 0
+            c.stall_since = 0
+        else if progress or c.stall_since == 0
+            c.stall_since = task.now()
+        end
+        var chunk = ""
+        var waited = false
+        match c.fill(h2_read_wait(c))
+            ok(d) -> chunk = d
+            err(e) ->
+                if e.kind != errors.Timeout or c.closing
+                    return
+                end
+                if h2_idle_due(c)
+                    h2_fail(c, 0, "idle")
+                    return
+                end
+                waited = true
+        end
+        if not waited
+            if chunk.len == 0
+                return
+            end
+            c.last_active = task.now()
+            c.buf = c.buf.__raw_slice(c.pos, c.buf.len) + chunk
+            c.pos = 0
+        end
+    end
+end
+
+// Serves one HTTP/2 connection over `fill`, `send` and `close` until it ends. The server's SETTINGS
+// frame goes out first, then the connection window is raised.
+func h2_serve(cx: Context, secure: bool, fill: func(long) -> text or error, send: func(text) -> error, close: func())
+    let srv = cx.srv
+    let peer = h2_settings_default()
+    let c = H2Conn {
+        cx: cx,
+        secure: secure,
+        fill: fill,
+        send: send,
+        close: close,
+        q: channel(H2Out),
+        queued: 0,
+        dead: false,
+        closing: false,
+        writer_done: false,
+        dec: hpack_decoder(H2_TABLE_SIZE, long(srv.max_head), long(h2_block_limit(srv)) * 2),
+        enc: hpack_encoder(H2_TABLE_SIZE, true),
+        enc_size: H2_TABLE_SIZE,
+        peer: peer,
+        send_window: 65535,
+        recv_window: H2_CONN_WINDOW,
+        credit: 0,
+        streams: {},
+        last_stream: 0,
+        goaway_in: false,
+        draining: false,
+        buf: "",
+        pos: 0,
+        in_block: false,
+        block_new: false,
+        block_end: false,
+        block_stream: 0,
+        block_bad: false,
+        block_parts: [],
+        block_len: 0,
+        block_conts: 0,
+        acks: 0,
+        rst_count: 0,
+        rst_since: 0,
+        last_active: task.now(),
+        stall_since: 0,
+        block_since: 0,
+        reg_id: 0,
+        drain_at: 0
+    }
+    c.reg_id = cx.reg.next
+    cx.reg.next += 1
+    cx.reg.conns[c.reg_id] = c
+    if cx.stats.stopped
+        c.draining = true
+    end
+    spawn h2_writer(c)
+    spawn h2_watch(c)
+    let mine: []H2Setting = [
+        H2Setting { id: H2_SETTING_MAX_CONCURRENT_STREAMS, value: long(srv.max_streams) },
+        H2Setting { id: H2_SETTING_INITIAL_WINDOW_SIZE, value: H2_STREAM_WINDOW },
+        H2Setting { id: H2_SETTING_MAX_HEADER_LIST_SIZE, value: long(srv.max_head) }
+    ]
+    h2_raw(c, h2_build_settings(mine))
+    h2_raw(c, h2_build_window_update(0, H2_CONN_WINDOW - 65535))
+    h2_reader(c)
+    c.closing = true
+    h2_enqueue(c, h2_out(3, ""))
+    while not c.writer_done
+        await sleep(2)
+    end
+    c.dead = true
+    h2_wake_all(c)
+    cx.reg.conns.remove(c.reg_id)
+end
+
+// ---------------------------------------------------------------------------
+// Over a real connection
+// ---------------------------------------------------------------------------
+
+func h2_conn_fill(src: Source, g: Guard) -> func(long) -> text or error
+    return func(ms)
+        if ms > 0
+            arm(src.conn, g, ms, false)
+        end
+        var part = ""
+        var failure: error? = nil
+        if src.secure.len > 0
+            match await src.secure[0].read(65536)
+                ok(p) -> part = p
+                err(e) -> failure = e
+            end
+        else
+            match await src.conn.read(65536)
+                ok(p) -> part = p
+                err(e) -> failure = e
+            end
+        end
+        let fired = g.fired
+        disarm(g)
+        if failure != nil
+            if fired
+                return error(errors.Timeout, "no data arrived for {ms} ms")
+            end
+            return failure
+        end
+        return part
+    end
+end
+
+func h2_conn_send(src: Source, g: Guard, ms: long) -> func(text) -> error
+    return func(data)
+        arm(src.conn, g, ms, true)
+        let sent = sent_ok(src, data)
+        let fired = g.fired
+        disarm(g)
+        if not sent
+            if fired
+                return error(errors.Timeout, "the peer did not read for {ms} ms")
+            end
+            return error(errors.Closed, "the connection is closed")
+        end
+        return
+    end
+end
+
+func h2_conn_close(src: Source, g: Guard) -> func()
+    return func()
+        arm(src.conn, g, 2000, true)
+        await src.close()
+        disarm(g)
+    end
+end
+
+// Serves an HTTP/2 connection (TLS, `h2` selected); returns once it is over and closed.
+func serve_h2_conn(src: Source, cx: Context)
+    let rg = Guard { gen: 0, fired: false }
+    let wg = Guard { gen: 0, fired: false }
+    h2_serve(cx, src.secure.len > 0, h2_conn_fill(src, rg), h2_conn_send(src, wg, cx.srv.write_timeout), h2_conn_close(src, wg))
+end
